@@ -1,0 +1,74 @@
+//! Adapter SBS chung chạy trên driver `bq40z50-rx` thật (đồng hồ pin mô phỏng).
+
+use bq40z50_rx::Bq40z50R5;
+use embedded_batteries_async::smart_battery::SmartBattery;
+use peabattery_adapters::{BlockingDelay, SmartBatteryChip};
+use peabattery_core::{
+    BusHandle, Capability, Chip, ChipDescriptor, ClassInfo, DeviceClass, TelemetryBody,
+};
+use peabattery_sim::i2c::{SbsBattery, SimI2cBus};
+use pollster::block_on;
+
+fn driver(battery: SbsBattery) -> Bq40z50R5<BusHandle, BlockingDelay> {
+    let bus = BusHandle::new(SimI2cBus::default().with_device(SbsBattery::ADDRESS, battery));
+    Bq40z50R5::new(bus, BlockingDelay)
+}
+
+fn chip(battery: SbsBattery) -> SmartBatteryChip<Bq40z50R5<BusHandle, BlockingDelay>> {
+    let descriptor = ChipDescriptor {
+        id: "ti.bq40z50",
+        vendor: "Texas Instruments",
+        model: "BQ40Z50",
+        class: DeviceClass::FuelGauge,
+        revision: Some("R5".into()),
+        capabilities: &[Capability::Telemetry],
+    };
+    SmartBatteryChip::new(descriptor, driver(battery), 4)
+}
+
+#[test]
+fn generic_adapter_reads_identity_and_telemetry() {
+    let mut chip = chip(SbsBattery::default());
+    let info = chip.identify().unwrap();
+    let ClassInfo::Gauge(pack) = info.class else {
+        panic!("expected gauge info")
+    };
+    assert_eq!(pack.manufacturer.as_deref(), Some(SbsBattery::MANUFACTURER));
+    assert_eq!(pack.device_name.as_deref(), Some(SbsBattery::DEVICE_NAME));
+    assert_eq!(pack.chemistry.as_deref(), Some(SbsBattery::CHEMISTRY));
+    assert_eq!(
+        (pack.design_capacity_mah, pack.design_voltage_mv),
+        (Some(5_000), Some(14_400))
+    );
+
+    let telemetry = chip.poll().unwrap();
+    let TelemetryBody::Gauge(g) = &telemetry.body else {
+        panic!("expected gauge telemetry")
+    };
+    assert_eq!((g.pack_voltage_mv, g.current_ma), (14_812, -1_820));
+    assert_eq!(g.relative_soc_pct, Some(62));
+    assert_eq!(g.remaining_capacity_mah, Some(2_976));
+    assert_eq!((g.time_to_empty_min, g.time_to_full_min), (Some(98), None));
+    assert_eq!(telemetry.temperatures[0].deci_celsius, 251);
+    assert_eq!(
+        telemetry.flags.iter().map(|f| f.id).collect::<Vec<_>>(),
+        ["DSG"]
+    );
+    assert!(telemetry.notices.is_empty());
+}
+
+/// Ghi lại hành vi khiến [`peabattery_adapters::sbs_string`] phải nhận cả hai dạng.
+#[test]
+fn this_driver_returns_the_raw_block_read_for_names() {
+    let mut raw = [0; 32];
+    block_on(driver(SbsBattery::default()).manufacturer_name(&mut raw)).unwrap();
+    assert_eq!(usize::from(raw[0]), SbsBattery::MANUFACTURER.len());
+}
+
+#[test]
+fn alarm_bits_become_flags() {
+    let battery = SbsBattery::default().with_word(0x16, 0x1A80); // OTA | TDA | RCA | INIT
+    let telemetry = chip(battery).poll().unwrap();
+    let ids: Vec<_> = telemetry.flags.iter().map(|f| f.id).collect();
+    assert_eq!(ids, ["OTA", "TDA", "RCA"]);
+}

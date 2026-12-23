@@ -1,0 +1,6 @@
+[build]
+target = "riscv32imc-unknown-none-elf"
+
+[target.riscv32imc-unknown-none-elf]
+# Chỉ nạp, không mở monitor: cổng USB được app dùng cho giao thức cầu nối.
+runner = "espflash flash"

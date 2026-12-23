@@ -1,0 +1,13 @@
+[package]
+name = "peabattery-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Giao thức cầu nối PC ↔ board (no_std, không cấp phát), dùng chung cho host và firmware"
+
+[dependencies]
+embedded-hal.workspace = true
+
+[lints]
+workspace = true

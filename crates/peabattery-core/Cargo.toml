@@ -1,0 +1,16 @@
+[package]
+name = "peabattery-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Mô hình dữ liệu, trait Chip, bus I2C, registry và session — không phụ thuộc UI hay phần cứng cụ thể"
+
+[dependencies]
+thiserror.workspace = true
+async-channel.workspace = true
+embedded-hal.workspace = true
+embedded-hal-async.workspace = true
+
+[lints]
+workspace = true

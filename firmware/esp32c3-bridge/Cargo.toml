@@ -1,0 +1,18 @@
+# Firmware cầu nối I²C cho ESP32-C3. Nằm ngoài workspace chính vì dùng target khác.
+[package]
+name = "peabattery-esp32c3-bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+peabattery-proto = { path = "../../crates/peabattery-proto" }
+esp-hal = { version = "1.3", features = ["esp32c3", "unstable"] } # module USB nằm sau `unstable`
+esp-backtrace = { version = "0.21", default-features = false, features = ["esp32c3", "panic-handler"] }
+esp-bootloader-esp-idf = { version = "0.7", features = ["esp32c3"] }
+
+[profile.release]
+opt-level = "s"
+lto = true

@@ -1,0 +1,31 @@
+[package]
+name = "peabattery-link"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Đường truyền PC ↔ board cầu nối chạy firmware peaBattery (ESP32, Arduino...)"
+
+[features]
+default = ["serial"]
+serial = ["dep:serialport"]
+
+[dependencies]
+peabattery-core.workspace = true
+peabattery-proto.workspace = true
+embedded-hal.workspace = true
+thiserror.workspace = true
+serialport = { version = "4", optional = true }
+
+[dev-dependencies]
+peabattery-sim.workspace = true
+bq25773 = "0.3"
+embedded-batteries-async = "0.3"
+pollster = "0.4"
+
+[[example]]
+name = "bridge_probe"
+required-features = ["serial"]
+
+[lints]
+workspace = true
