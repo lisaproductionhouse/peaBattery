@@ -9,7 +9,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::bus::BusHandle;
-use crate::chip::{Chip, ChipDescriptor, ChipFactory, DeviceClass};
+use crate::chip::{Chip, ChipDescriptor, ChipFactory};
 use crate::error::DeviceError;
 
 /// Chip gắn với thế giới bên ngoài bằng cách nào.
@@ -102,19 +102,13 @@ impl Registry {
     pub fn find(&self, id: &str) -> Option<&ChipSpec> {
         self.specs.iter().find(|spec| spec.descriptor.id == id)
     }
-
-    pub fn of_class(&self, class: DeviceClass) -> impl Iterator<Item = &ChipSpec> + '_ {
-        self.specs
-            .iter()
-            .filter(move |spec| spec.descriptor.class == class)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chip::Capability;
-    use crate::telemetry::{ChipInfo, ClassInfo, Telemetry};
+    use crate::telemetry::ChipInfo;
 
     struct Dummy(ChipDescriptor);
 
@@ -125,64 +119,51 @@ mod tests {
         fn identify(&mut self) -> Result<ChipInfo, DeviceError> {
             Ok(ChipInfo {
                 identity: vec![],
-                class: ClassInfo::Gauge(Default::default()),
+                pack: Default::default(),
             })
         }
-        fn poll(&mut self) -> Result<Telemetry, DeviceError> {
+        fn poll(&mut self) -> Result<crate::Telemetry, DeviceError> {
             Err(DeviceError::Unsupported("dummy"))
         }
     }
 
-    fn descriptor(id: &'static str, class: DeviceClass) -> ChipDescriptor {
+    fn descriptor(id: &'static str) -> ChipDescriptor {
         ChipDescriptor {
             id,
             vendor: "test",
             model: "Dummy",
-            class,
             revision: None,
             capabilities: &[Capability::Telemetry],
         }
     }
 
-    fn spec(id: &'static str, class: DeviceClass) -> ChipSpec {
-        let d = descriptor(id, class);
+    fn spec(id: &'static str) -> ChipSpec {
+        let d = descriptor(id);
         ChipSpec::new(d.clone(), Attachment::Virtual, move |_| {
             Ok(Box::new(Dummy(d.clone())))
         })
     }
 
     #[test]
-    fn registers_finds_and_filters_by_class() {
+    fn registers_and_finds_by_id() {
         let mut registry = Registry::new();
-        registry.register(spec("a", DeviceClass::Charger)).unwrap();
-        registry
-            .register(spec("b", DeviceClass::FuelGauge))
-            .unwrap();
-        registry.register(spec("c", DeviceClass::Charger)).unwrap();
-
-        assert_eq!(registry.specs().len(), 3);
+        registry.register(spec("a")).unwrap();
+        registry.register(spec("b")).unwrap();
+        assert_eq!(registry.specs().len(), 2);
         assert!(registry.find("b").is_some());
         assert!(registry.find("zzz").is_none());
-        let chargers: Vec<_> = registry
-            .of_class(DeviceClass::Charger)
-            .map(|s| s.descriptor.id)
-            .collect();
-        assert_eq!(chargers, ["a", "c"]);
     }
 
     #[test]
     fn duplicate_ids_are_rejected() {
         let mut registry = Registry::new();
-        registry.register(spec("a", DeviceClass::Charger)).unwrap();
-        assert_eq!(
-            registry.register(spec("a", DeviceClass::FuelGauge)),
-            Err(DuplicateChip("a"))
-        );
+        registry.register(spec("a")).unwrap();
+        assert_eq!(registry.register(spec("a")), Err(DuplicateChip("a")));
     }
 
     #[test]
     fn factory_opens_the_chip_when_called() {
-        let spec = spec("a", DeviceClass::Charger);
+        let spec = spec("a");
         let factory = spec.factory(OpenRequest::default());
         let chip = factory().unwrap();
         assert_eq!(chip.descriptor().id, "a");

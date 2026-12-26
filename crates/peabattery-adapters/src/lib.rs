@@ -1,17 +1,14 @@
-//! Lớp chung trên **trait chuẩn** `embedded-batteries(-async)`: driver nào cài
-//! trait thì phần tương ứng của peaBattery có sẵn, không cần viết lại.
+//! Lớp chung trên trait chuẩn `embedded-batteries-async::smart_battery::SmartBattery`:
+//! driver nào cài trait này là có sẵn [`SmartBatteryChip`], không cần viết lại.
 //!
-//! - [`SmartBatteryChip`]: đồng hồ pin SBS bất kỳ → đầy đủ [`peabattery_core::Chip`].
-//! - [`StandardDriver`]: bộ sạc bất kỳ cài `Charger` → [`peabattery_core::ChargeControl`].
-//! - [`BlockingDelay`]: `DelayNs` cho driver async chạy trong luồng session.
-//!
-//! Trait `Charger` chuẩn chỉ có hai lệnh *ghi* (dòng và áp sạc), nên telemetry của
-//! bộ sạc vẫn là việc của adapter riêng từng chip.
+//! Phần đặc thù từng chip (cell riêng lẻ, thanh ghi trạng thái mở rộng, bảo
+//! mật Sealed/Unsealed/Full Access) không có trong trait chuẩn, nên vẫn là
+//! việc của adapter riêng (ví dụ `peabattery-chip-bq40z50`) — thường bằng cách
+//! gọi [`SmartBatteryChip::poll`]/[`identify`](SmartBatteryChip::identify) rồi
+//! bổ sung thêm vào kết quả.
 
-mod charger;
 mod delay;
 mod smart_battery;
 
-pub use charger::StandardDriver;
 pub use delay::BlockingDelay;
 pub use smart_battery::{SmartBatteryChip, sbs_string};

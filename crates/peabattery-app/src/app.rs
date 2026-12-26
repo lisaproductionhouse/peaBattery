@@ -1,5 +1,5 @@
-//! Khung ứng dụng: danh mục chip, trạng thái kết nối, dây nối session → giao diện,
-//! bố cục chính.
+//! Khung ứng dụng: nguồn chip (mô phỏng hoặc board thật qua cầu nối), trạng
+//! thái kết nối, dây nối session → giao diện, bố cục chính.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -7,55 +7,28 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyElement, Context, Div, FontWeight, SharedString, Task, Window, div, prelude::*, px, rgb,
 };
+use peabattery_adapters::BlockingDelay;
+use peabattery_chip_bq40z50::Bq40z50Chip;
 use peabattery_core::{
-    AccessMode, Attachment, Capability, ChargeSetting, ChipDescriptor, ChipInfo, DeviceClass,
-    DisconnectReason, OpenRequest, Registry, SessionConfig, SessionEvent, SessionHandle, Telemetry,
-    session,
+    AccessMode, BackendError, BackendRegistry, Capability, ChipDescriptor, ChipFactory, ChipInfo,
+    DeviceError, DisconnectReason, Endpoint, OpenRequest, Registry, SecurityCommand, SessionConfig,
+    SessionEvent, SessionHandle, Telemetry, session,
 };
-use peabattery_sim::{ChargerScenario, GaugeScenario, SimControl};
+use peabattery_link::SerialBridgeBackend;
+use peabattery_sim::{DEMO_FULL_ACCESS_KEY, DEMO_UNSEAL_KEY, GaugeScenario, SimControl};
 
 use crate::{pages, theme, ui};
 
 const LOG_CAPACITY: usize = 200;
 const LOG_VISIBLE: usize = 10;
+const MIN_CELLS: u8 = 1;
+const MAX_CELLS: u8 = 4;
 
-/// Kịch bản của bộ mô phỏng; danh sách hiển thị theo lớp của chip đang chọn.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SimChoice {
-    Charger(ChargerScenario),
-    Gauge(GaugeScenario),
+enum ChipSource {
+    Simulated,
+    Board,
 }
-
-const CHARGER_SCENARIOS: [(SimChoice, &str); 5] = [
-    (
-        SimChoice::Charger(ChargerScenario::Charge),
-        "Sạc bình thường",
-    ),
-    (
-        SimChoice::Charger(ChargerScenario::InputLimited),
-        "Adapter quá tải",
-    ),
-    (
-        SimChoice::Charger(ChargerScenario::BatteryOnly),
-        "Rút adapter",
-    ),
-    (SimChoice::Charger(ChargerScenario::Inhibited), "Cấm sạc"),
-    (
-        SimChoice::Charger(ChargerScenario::AdapterOvervoltage),
-        "Adapter quá áp",
-    ),
-];
-
-const GAUGE_SCENARIOS: [(SimChoice, &str); 5] = [
-    (SimChoice::Gauge(GaugeScenario::Idle), "Nghỉ"),
-    (SimChoice::Gauge(GaugeScenario::Discharge), "Xả"),
-    (SimChoice::Gauge(GaugeScenario::Charge), "Sạc"),
-    (SimChoice::Gauge(GaugeScenario::CellImbalance), "Lệch cell"),
-    (
-        SimChoice::Gauge(GaugeScenario::OverTemperature),
-        "Quá nhiệt",
-    ),
-];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LogLevel {
@@ -70,7 +43,7 @@ struct LogEntry {
     text: SharedString,
 }
 
-/// Thông tin chip/pack của kết nối đang mở.
+/// Thông tin chip của kết nối đang mở.
 struct Connection {
     chip: ChipDescriptor,
     info: ChipInfo,
@@ -85,8 +58,11 @@ enum LinkState {
 
 pub struct AppView {
     registry: Registry,
-    /// Chỉ số chip đang chọn trong `registry`.
-    selected: usize,
+    source: ChipSource,
+    backends: BackendRegistry,
+    endpoints: Vec<Endpoint>,
+    selected_endpoint: Option<usize>,
+    board_cell_count: u8,
     link: LinkState,
     access: AccessMode,
     session: Option<SessionHandle>,
@@ -99,18 +75,10 @@ pub struct AppView {
     started: Instant,
 }
 
-fn class_label(class: DeviceClass) -> &'static str {
-    match class {
-        DeviceClass::Charger => "Bộ sạc",
-        DeviceClass::FuelGauge => "Đồng hồ pin",
-    }
-}
-
-fn maintenance_text(id: &str) -> String {
-    match id {
-        "enable_adc" => "Đã bật ADC.".to_owned(),
-        "refresh_watchdog" => "Đã làm mới watchdog.".to_owned(),
-        other => format!("Đã duy trì thiết bị ({other})."),
+fn security_command_text(command: SecurityCommand) -> &'static str {
+    match command {
+        SecurityCommand::SendAccessKey(_) => "gửi khoá",
+        SecurityCommand::Seal => "niêm phong",
     }
 }
 
@@ -118,10 +86,18 @@ impl AppView {
     pub fn new(_cx: &mut Context<Self>) -> Self {
         let sim = SimControl::default();
         let mut registry = Registry::new();
-        let startup_error = peabattery_sim::register_all(&mut registry, &sim).err();
+        let registry_error = peabattery_sim::register_all(&mut registry, &sim).err();
+
+        let mut backends = BackendRegistry::new();
+        backends.register(SerialBridgeBackend).ok();
+
         let mut view = Self {
             registry,
-            selected: 0,
+            source: ChipSource::Simulated,
+            backends,
+            endpoints: Vec::new(),
+            selected_endpoint: None,
+            board_cell_count: 4,
             link: LinkState::Disconnected,
             access: AccessMode::default(),
             session: None,
@@ -131,9 +107,13 @@ impl AppView {
             log: VecDeque::new(),
             started: Instant::now(),
         };
-        match startup_error {
-            Some(error) => view.push_log(LogLevel::Error, format!("Lỗi danh mục chip: {error}")),
-            None => view.push_log(LogLevel::Info, "Sẵn sàng. Chọn chip rồi nhấn Kết nối."),
+        match registry_error {
+            Some(error) => {
+                view.push_log(LogLevel::Error, format!("Lỗi danh mục mô phỏng: {error}"))
+            }
+            None => {
+                view.push_log(LogLevel::Info, "Sẵn sàng. Chọn nguồn rồi nhấn Kết nối.");
+            }
         }
         view
     }
@@ -149,28 +129,61 @@ impl AppView {
         });
     }
 
-    fn selected_descriptor(&self) -> Option<&ChipDescriptor> {
-        self.registry
-            .specs()
-            .get(self.selected)
-            .map(|spec| &spec.descriptor)
-    }
-
-    fn is_virtual(&self) -> bool {
-        self.registry
-            .specs()
-            .get(self.selected)
-            .is_some_and(|spec| spec.attachment == Attachment::Virtual)
+    fn supports_security(&self) -> bool {
+        match (&self.link, self.source) {
+            (LinkState::Connected(connection), _) => {
+                connection.chip.supports(Capability::SecurityModes)
+            }
+            (_, ChipSource::Board) => true, // Bq40z50Chip luôn có bề mặt này
+            (_, ChipSource::Simulated) => self
+                .registry
+                .find(peabattery_sim::GAUGE_ID)
+                .is_some_and(|spec| spec.descriptor.supports(Capability::SecurityModes)),
+        }
     }
 
     // ------------------------------------------------------------ hành động
 
-    fn select_chip(&mut self, index: usize, cx: &mut Context<Self>) {
-        if matches!(self.link, LinkState::Disconnected) && index < self.registry.specs().len() {
-            self.selected = index;
+    fn set_source(&mut self, source: ChipSource, cx: &mut Context<Self>) {
+        if matches!(self.link, LinkState::Disconnected) && self.source != source {
+            self.source = source;
             self.latest = None;
+            if source == ChipSource::Board {
+                self.refresh_endpoints();
+            }
             cx.notify();
         }
+    }
+
+    fn refresh_endpoints(&mut self) {
+        let (endpoints, errors) = self.backends.enumerate();
+        for (backend, error) in errors {
+            self.push_log(
+                LogLevel::Warn,
+                format!("Backend `{backend}` không liệt kê được: {error}"),
+            );
+        }
+        if endpoints.is_empty() {
+            self.push_log(LogLevel::Info, "Không thấy cổng nối tiếp nào.");
+        }
+        self.selected_endpoint = if endpoints.is_empty() { None } else { Some(0) };
+        self.endpoints = endpoints;
+    }
+
+    fn select_endpoint(&mut self, index: usize, cx: &mut Context<Self>) {
+        if matches!(self.link, LinkState::Disconnected) && index < self.endpoints.len() {
+            self.selected_endpoint = Some(index);
+            cx.notify();
+        }
+    }
+
+    fn adjust_cell_count(&mut self, delta: i8, cx: &mut Context<Self>) {
+        if !matches!(self.link, LinkState::Disconnected) {
+            return;
+        }
+        let next = (self.board_cell_count as i8 + delta).clamp(MIN_CELLS as i8, MAX_CELLS as i8);
+        self.board_cell_count = next as u8;
+        cx.notify();
     }
 
     fn set_access(&mut self, mode: AccessMode, cx: &mut Context<Self>) {
@@ -183,8 +196,7 @@ impl AppView {
         }
         let text = match mode {
             AccessMode::ObserveOnly => "Chế độ chỉ quan sát: không ghi gì vào chip.",
-            AccessMode::Maintain => "Chế độ duy trì: cho phép ghi để giữ ADC và watchdog.",
-            AccessMode::Control => "Chế độ điều khiển.",
+            AccessMode::Control => "Chế độ điều khiển: cho phép lệnh bảo mật.",
         };
         self.push_log(LogLevel::Info, text);
         cx.notify();
@@ -194,22 +206,43 @@ impl AppView {
         if !matches!(self.link, LinkState::Disconnected) {
             return;
         }
-        let Some(spec) = self.registry.specs().get(self.selected).cloned() else {
-            return;
+        let factory: ChipFactory = match self.source {
+            ChipSource::Simulated => {
+                let Some(spec) = self.registry.find(peabattery_sim::GAUGE_ID).cloned() else {
+                    self.push_log(LogLevel::Error, "Không có chip mô phỏng nào đăng ký.");
+                    return;
+                };
+                spec.factory(OpenRequest::default())
+            }
+            ChipSource::Board => {
+                let Some(endpoint) = self.selected_endpoint.and_then(|i| self.endpoints.get(i))
+                else {
+                    self.push_log(LogLevel::Error, "Chưa chọn cổng nào.");
+                    return;
+                };
+                let backends = self.backends.clone();
+                let endpoint = endpoint.clone();
+                let cell_count = self.board_cell_count;
+                Box::new(move || {
+                    let opened = backends
+                        .open(&endpoint)
+                        .map_err(|error: BackendError| DeviceError::Bus(error.to_string()))?;
+                    let chip = Bq40z50Chip::new(opened.bus, BlockingDelay, cell_count);
+                    Ok(Box::new(chip) as _)
+                })
+            }
         };
+
         let config = SessionConfig {
             access: self.access,
             ..SessionConfig::default()
         };
-        match session::spawn(spec.factory(OpenRequest::default()), config) {
+        match session::spawn(factory, config) {
             Ok((handle, events)) => {
                 self.session = Some(handle);
                 self.link = LinkState::Connecting;
                 self.latest = None;
-                self.push_log(
-                    LogLevel::Info,
-                    format!("Đang kết nối {}…", spec.descriptor.model),
-                );
+                self.push_log(LogLevel::Info, "Đang kết nối…");
                 self.listener = Some(cx.spawn(async move |this, cx| {
                     let mut ended = false;
                     while let Ok(event) = events.recv().await {
@@ -245,19 +278,9 @@ impl AppView {
         cx.notify();
     }
 
-    fn set_sim_scenario(&mut self, choice: SimChoice, cx: &mut Context<Self>) {
-        match choice {
-            SimChoice::Charger(scenario) => self.sim.set_charger_scenario(scenario),
-            SimChoice::Gauge(scenario) => self.sim.set_gauge_scenario(scenario),
-        }
+    fn set_gauge_scenario(&mut self, scenario: GaugeScenario, cx: &mut Context<Self>) {
+        self.sim.set_gauge_scenario(scenario);
         cx.notify();
-    }
-
-    fn sim_choice_is_current(&self, choice: SimChoice) -> bool {
-        match choice {
-            SimChoice::Charger(scenario) => self.sim.charger_scenario() == scenario,
-            SimChoice::Gauge(scenario) => self.sim.gauge_scenario() == scenario,
-        }
     }
 
     fn toggle_link(&mut self, cx: &mut Context<Self>) {
@@ -269,6 +292,13 @@ impl AppView {
             "Đã cắt liên lạc mô phỏng."
         };
         self.push_log(LogLevel::Info, text);
+        cx.notify();
+    }
+
+    fn send_security(&mut self, command: SecurityCommand, cx: &mut Context<Self>) {
+        if let Some(handle) = &self.session {
+            handle.send_security_command(command);
+        }
         cx.notify();
     }
 
@@ -284,19 +314,15 @@ impl AppView {
                 self.link = LinkState::Connected(Box::new(Connection { chip, info }));
             }
             SessionEvent::Telemetry(telemetry) => self.latest = Some(telemetry),
-            SessionEvent::Maintenance(id) => self.push_log(LogLevel::Info, maintenance_text(id)),
-            SessionEvent::ControlResult { setting, outcome } => {
-                let what = match setting {
-                    ChargeSetting::CurrentMa(value) => format!("dòng sạc {value} mA"),
-                    ChargeSetting::VoltageMv(value) => format!("áp sạc {value} mV"),
-                };
+            SessionEvent::SecurityResult { command, outcome } => {
+                let what = security_command_text(command);
                 match outcome {
-                    Ok(accepted) => self.push_log(
-                        LogLevel::Info,
-                        format!("Đã đặt {what}; chip xác nhận {accepted}."),
-                    ),
+                    Ok(state) => {
+                        let label = pages::security::state_label(Some(state)).0;
+                        self.push_log(LogLevel::Info, format!("Đã {what}; mức hiện tại: {label}."));
+                    }
                     Err(error) => {
-                        self.push_log(LogLevel::Warn, format!("Không đặt được {what}: {error}"));
+                        self.push_log(LogLevel::Warn, format!("Không thể {what}: {error}"));
                     }
                 }
             }
@@ -368,7 +394,7 @@ impl AppView {
                                     .child("peaBattery"),
                             ),
                     )
-                    .child(self.chip_switch(cx))
+                    .child(self.source_switch(cx))
                     .child(self.access_switch(cx))
                     .child(self.connect_button(cx))
                     .child(div().text_color(rgb(theme::INK_DIM)).child(status)),
@@ -376,56 +402,58 @@ impl AppView {
             .child(self.chip_summary())
     }
 
-    /// Chọn chip từ danh mục; chỉ đổi được khi chưa kết nối.
-    fn chip_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn source_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let can_switch = matches!(self.link, LinkState::Disconnected);
-        let mut row = div()
+        let segment = |label: &'static str, active: bool, source: ChipSource| {
+            let mut segment = div().id(label).px_3().py_1().text_color(rgb(if active {
+                theme::INK
+            } else {
+                theme::INK_DIM
+            }));
+            if active {
+                segment = segment.bg(rgb(theme::PANEL));
+            }
+            if !active && can_switch {
+                segment = segment
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::PANEL)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_source(source, cx)));
+            } else if !active {
+                segment = segment.opacity(0.5);
+            }
+            segment.child(label)
+        };
+        div()
             .flex()
             .rounded(px(4.))
             .overflow_hidden()
             .border_1()
-            .border_color(rgb(theme::STRIP));
-        for (index, spec) in self.registry.specs().iter().enumerate() {
-            let active = index == self.selected;
-            row = row.child(
-                div()
-                    .id(("chip", index))
-                    .px_3()
-                    .py_1()
-                    .text_color(rgb(if active { theme::INK } else { theme::INK_DIM }))
-                    .when(active, |segment| segment.bg(rgb(theme::PANEL)))
-                    .when(!active && !can_switch, |segment| segment.opacity(0.5))
-                    .when(!active && can_switch, |segment| {
-                        segment
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(theme::PANEL)))
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.select_chip(index, cx)),
-                            )
-                    })
-                    .child(spec.descriptor.model),
-            );
-        }
-        row
+            .border_color(rgb(theme::STRIP))
+            .child(segment(
+                "Mô phỏng",
+                self.source == ChipSource::Simulated,
+                ChipSource::Simulated,
+            ))
+            .child(segment(
+                "Qua board",
+                self.source == ChipSource::Board,
+                ChipSource::Board,
+            ))
     }
 
-    /// Quyền ghi; chỉ hiện với chip cần duy trì (ADC, watchdog...).
     fn access_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let needs_maintenance = self
-            .selected_descriptor()
-            .is_some_and(|descriptor| descriptor.supports(Capability::Maintenance));
+        if !self.supports_security() {
+            return div();
+        }
         let mut row = div()
             .flex()
             .rounded(px(4.))
             .overflow_hidden()
             .border_1()
             .border_color(rgb(theme::STRIP));
-        if !needs_maintenance {
-            return div();
-        }
         for (index, (mode, label)) in [
             (AccessMode::ObserveOnly, "Chỉ quan sát"),
-            (AccessMode::Maintain, "Duy trì"),
+            (AccessMode::Control, "Điều khiển"),
         ]
         .into_iter()
         .enumerate()
@@ -486,34 +514,59 @@ impl AppView {
     fn chip_summary(&self) -> impl IntoElement {
         let summary = div().flex().items_center().gap_3();
         match &self.link {
-            LinkState::Connected(connection) => summary
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(connection.chip.display_name()),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(theme::INK_DIM))
-                        .child(class_label(connection.chip.class)),
-                ),
+            LinkState::Connected(connection) => summary.child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(connection.chip.display_name()),
+            ),
             _ => summary,
         }
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let class = self
-            .selected_descriptor()
-            .map(|descriptor| descriptor.class);
+        div()
+            .w(px(220.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .px_2()
+            .py_3()
+            .border_r_1()
+            .border_color(rgb(theme::STRIP))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(nav_item("Tổng quan", true, None))
+                    .child(nav_item("Thanh ghi", false, Some("sắp có")))
+                    .child(nav_item("Data Flash", false, Some("sắp có"))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .px_1()
+                    .when(self.source == ChipSource::Simulated, |panel| {
+                        panel.child(self.scenario_panel(cx))
+                    })
+                    .when(self.source == ChipSource::Board, |panel| {
+                        panel.child(self.board_panel(cx))
+                    })
+                    .when(self.supports_security(), |panel| {
+                        panel.child(self.security_panel(cx))
+                    }),
+            )
+    }
 
+    fn scenario_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.sim.gauge_scenario();
         let mut scenarios = div().flex().flex_col().gap_1();
-        let choices: &[(SimChoice, &str)] = match class {
-            Some(DeviceClass::Charger) => &CHARGER_SCENARIOS,
-            Some(DeviceClass::FuelGauge) => &GAUGE_SCENARIOS,
-            None => &[],
-        };
-        for (index, (choice, label)) in choices.iter().copied().enumerate() {
-            let selected = self.sim_choice_is_current(choice);
+        for (index, scenario) in GaugeScenario::ALL.into_iter().enumerate() {
+            let selected = scenario == current;
             scenarios = scenarios.child(
                 div()
                     .id(("scenario", index))
@@ -525,7 +578,9 @@ impl AppView {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::PANEL)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_sim_scenario(choice, cx)))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_gauge_scenario(scenario, cx)),
+                    )
                     .child(
                         div()
                             .size(px(9.))
@@ -537,7 +592,7 @@ impl AppView {
                     .child(
                         div()
                             .text_color(rgb(if selected { theme::INK } else { theme::INK_DIM }))
-                            .child(label),
+                            .child(scenario_label(scenario)),
                     ),
             );
         }
@@ -561,131 +616,252 @@ impl AppView {
             });
 
         div()
-            .w(px(208.))
-            .h_full()
-            .flex_none()
             .flex()
             .flex_col()
-            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::INK_DIM))
+                    .child("Kịch bản mô phỏng"),
+            )
+            .child(scenarios)
+            .child(link_toggle)
+    }
+
+    fn board_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let can_edit = matches!(self.link, LinkState::Disconnected);
+        let mut ports = div().flex().flex_col().gap_1();
+        if self.endpoints.is_empty() {
+            ports = ports.child(
+                div()
+                    .text_color(rgb(theme::INK_FAINT))
+                    .child("Không thấy cổng nào."),
+            );
+        }
+        for (index, endpoint) in self.endpoints.iter().enumerate() {
+            let selected = self.selected_endpoint == Some(index);
+            ports = ports.child(
+                div()
+                    .id(("port", index))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.))
+                    .text_xs()
+                    .when(selected, |row| {
+                        row.bg(rgb(theme::PANEL)).text_color(rgb(theme::INK))
+                    })
+                    .when(!selected, |row| row.text_color(rgb(theme::INK_DIM)))
+                    .when(can_edit, |row| {
+                        row.cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::PANEL)))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.select_endpoint(index, cx)),
+                            )
+                    })
+                    .child(endpoint.label.clone()),
+            );
+        }
+        let refresh = div()
+            .id("refresh-ports")
             .px_2()
-            .py_3()
-            .border_r_1()
+            .py_1()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(rgb(theme::STRIP))
+            .text_color(rgb(theme::INK_DIM))
+            .when(can_edit, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::PANEL)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_endpoints();
+                        cx.notify();
+                    }))
+            })
+            .child("Làm mới danh sách cổng");
+
+        let stepper = |label: &'static str, delta: i8| {
+            div()
+                .id(("cells", usize::from(delta < 0)))
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(theme::STRIP))
+                .when(can_edit, |button| {
+                    button
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::PANEL)))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.adjust_cell_count(delta, cx)),
+                        )
+                })
+                .child(label)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::INK_DIM))
+                    .child("Cổng nối tiếp"),
+            )
+            .child(ports)
+            .child(refresh)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pt_2()
+                    .child(div().text_color(rgb(theme::INK_DIM)).child("Số cell"))
+                    .child(stepper("–", -1))
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .flex()
+                            .justify_center()
+                            .child(self.board_cell_count.to_string()),
+                    )
+                    .child(stepper("+", 1)),
+            )
+    }
+
+    fn security_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let connected = matches!(self.link, LinkState::Connected(_));
+        let in_control = self.access == AccessMode::Control;
+        let security = self.latest.as_ref().and_then(|t| t.security);
+        let can_use_demo_keys = connected && in_control && self.source == ChipSource::Simulated;
+        let can_seal = connected && in_control;
+
+        let action = |label: &'static str, enabled: bool, on_click: SecurityCommand| {
+            let mut button = div()
+                .id(label)
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .text_xs()
+                .border_1()
+                .border_color(rgb(theme::STRIP));
+            if enabled {
+                button = button
+                    .text_color(rgb(theme::INK))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::PANEL)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.send_security(on_click, cx)));
+            } else {
+                button = button.text_color(rgb(theme::INK_FAINT)).opacity(0.6);
+            }
+            button.child(label)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_3()
+            .border_t_1()
             .border_color(rgb(theme::STRIP))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(nav_item("Tổng quan", true, None))
-                    .child(nav_item("Cài đặt", false, Some("sắp có")))
-                    .child(nav_item("Thanh ghi", false, Some("sắp có")))
-                    .when(class == Some(DeviceClass::FuelGauge), |nav| {
-                        nav.child(nav_item("Data Flash", false, Some("sắp có")))
-                    }),
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::INK_DIM))
+                            .child("Bảo mật"),
+                    )
+                    .child(pages::security::pill(security)),
             )
-            .when(self.is_virtual(), |panel| {
+            .when(!in_control, |panel| {
                 panel.child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .px_1()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme::INK_DIM))
-                                .child("Kịch bản mô phỏng"),
-                        )
-                        .child(scenarios)
-                        .child(link_toggle),
+                        .text_xs()
+                        .text_color(rgb(theme::INK_FAINT))
+                        .child("Bật \"Điều khiển\" ở thanh trên để gửi lệnh."),
                 )
             })
+            .child(action(
+                "Khoá Unseal (demo)",
+                can_use_demo_keys,
+                SecurityCommand::SendAccessKey(DEMO_UNSEAL_KEY),
+            ))
+            .child(action(
+                "Khoá Full Access (demo)",
+                can_use_demo_keys,
+                SecurityCommand::SendAccessKey(DEMO_FULL_ACCESS_KEY),
+            ))
+            .when(self.source == ChipSource::Board, |panel| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::INK_FAINT))
+                        .child("Chưa có ô nhập khoá thật cho board — xem ROADMAP."),
+                )
+            })
+            .child(action(
+                "Niêm phong lại (Seal)",
+                can_seal,
+                SecurityCommand::Seal,
+            ))
     }
 
     /// Ghi chú về chất lượng dữ liệu, kèm nút xử lý nếu có.
-    fn notices(&self, telemetry: &Telemetry, cx: &mut Context<Self>) -> Div {
+    fn notices(&self, telemetry: &Telemetry) -> Div {
         let mut list = div().flex().flex_col().gap_2();
-        for (index, notice) in telemetry.notices.iter().enumerate() {
-            let (text, offers_maintain) = match notice.id {
-                "adc_off" => ("ADC đang tắt nên chưa có điện áp và dòng điện.", true),
-                "watchdog_expired" => (
-                    "Watchdog đã hết hạn: dòng sạc bị đưa về 0. Cần lập trình lại dòng sạc để sạc tiếp.",
-                    false,
-                ),
-                "capacity_in_power_units" => {
-                    ("Đồng hồ pin đang báo dung lượng theo đơn vị 10 mWh.", false)
-                }
-                "sbs_error" => ("Đồng hồ pin báo mã lỗi cho lệnh vừa gửi.", false),
-                _ => (notice.text, false),
-            };
-            let offer = offers_maintain && self.access == AccessMode::ObserveOnly;
+        for notice in &telemetry.notices {
             list = list.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
                     .px_3()
                     .py_2()
                     .rounded(px(3.))
                     .border_l_2()
                     .border_color(rgb(theme::AMBER))
                     .bg(rgb(theme::PANEL))
-                    .child(div().child(text))
-                    .when(offer, |row| {
-                        row.child(
-                            div()
-                                .id(("notice-action", index))
-                                .flex_none()
-                                .px_3()
-                                .py_1()
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(rgb(theme::AMBER))
-                                .text_color(rgb(theme::AMBER))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(theme::CASING)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_access(AccessMode::Maintain, cx);
-                                }))
-                                .child("Bật chế độ Duy trì"),
-                        )
-                    }),
+                    .child(notice.text),
             );
         }
         list.pb_3()
     }
 
-    fn content(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let body: AnyElement = match (&self.link, &self.latest) {
-            (LinkState::Connected(connection), Some(telemetry)) => div()
-                .flex()
-                .flex_col()
-                .child(self.notices(telemetry, cx))
-                .child(pages::overview(telemetry, &connection.info))
-                .into_any_element(),
-            (LinkState::Disconnected, _) => div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .py_8()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Chưa có dữ liệu"),
-                )
-                .child(div().text_color(rgb(theme::INK_DIM)).child(
-                    "Chọn chip ở thanh trên rồi nhấn Kết nối. Với chip mô phỏng, đổi kịch bản \
-                         ở thanh bên để xem các trạng thái cảnh báo.",
-                ))
-                .into_any_element(),
-            _ => div()
-                .py_8()
-                .text_color(rgb(theme::INK_DIM))
-                .child("Đang chờ dữ liệu đầu tiên…")
-                .into_any_element(),
-        };
+    fn content(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+        let body: AnyElement =
+            match (&self.link, &self.latest) {
+                (LinkState::Connected(connection), Some(telemetry)) => div()
+                    .flex()
+                    .flex_col()
+                    .child(self.notices(telemetry))
+                    .child(pages::overview(telemetry, &connection.info))
+                    .into_any_element(),
+                (LinkState::Disconnected, _) => div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .py_8()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Chưa có dữ liệu"),
+                    )
+                    .child(div().text_color(rgb(theme::INK_DIM)).child(
+                        "Chọn \"Mô phỏng\" hoặc \"Qua board\" ở thanh trên rồi nhấn Kết nối.",
+                    ))
+                    .into_any_element(),
+                _ => div()
+                    .py_8()
+                    .text_color(rgb(theme::INK_DIM))
+                    .child("Đang chờ dữ liệu đầu tiên…")
+                    .into_any_element(),
+            };
         div()
             .id("content")
             .flex_1()
@@ -749,6 +925,16 @@ impl Render for AppView {
                     .child(self.sidebar(cx))
                     .child(self.content(cx)),
             )
+    }
+}
+
+fn scenario_label(scenario: GaugeScenario) -> &'static str {
+    match scenario {
+        GaugeScenario::Idle => "Nghỉ",
+        GaugeScenario::Discharge => "Xả",
+        GaugeScenario::Charge => "Sạc",
+        GaugeScenario::CellImbalance => "Lệch cell",
+        GaugeScenario::OverTemperature => "Quá nhiệt",
     }
 }
 

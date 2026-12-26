@@ -6,8 +6,8 @@ use embedded_batteries_async::smart_battery::{
     BatteryStatusFields, CapacityModeValue, Error, ErrorCode, ErrorKind, SmartBattery,
 };
 use peabattery_core::{
-    Chip, ChipDescriptor, ChipInfo, ClassInfo, DeviceError, GaugeReadings, InfoItem, Notice,
-    PackInfo, Severity, StatusFlag, Telemetry, TelemetryBody, TemperatureReading,
+    Chip, ChipDescriptor, ChipInfo, DeviceError, GaugeReadings, InfoItem, Notice, PackInfo,
+    Severity, StatusFlag, Telemetry, TemperatureReading,
 };
 use pollster::block_on;
 
@@ -124,6 +124,12 @@ impl<B: SmartBattery + Send> SmartBatteryChip<B> {
             cell_count,
         }
     }
+
+    /// Driver bên trong — để adapter riêng của chip gọi thêm các API ngoài
+    /// trait chuẩn (thanh ghi mở rộng, bảo mật...).
+    pub fn battery_mut(&mut self) -> &mut B {
+        &mut self.battery
+    }
 }
 
 impl<B: SmartBattery + Send> Chip for SmartBatteryChip<B> {
@@ -156,7 +162,7 @@ impl<B: SmartBattery + Send> Chip for SmartBatteryChip<B> {
                 item("Chemistry", &chemistry),
                 item("Serial number", &serial),
             ],
-            class: ClassInfo::Gauge(PackInfo {
+            pack: PackInfo {
                 manufacturer: Some(manufacturer),
                 device_name: Some(device_name),
                 chemistry: Some(chemistry),
@@ -164,7 +170,7 @@ impl<B: SmartBattery + Send> Chip for SmartBatteryChip<B> {
                 cell_count: self.cell_count,
                 design_capacity_mah,
                 design_voltage_mv: Some(design_voltage_mv),
-            }),
+            },
         })
     }
 
@@ -206,13 +212,16 @@ impl<B: SmartBattery + Send> Chip for SmartBatteryChip<B> {
         }
         Ok(Telemetry {
             taken_at: SystemTime::now(),
-            body: TelemetryBody::Gauge(readings),
+            readings,
             temperatures: vec![TemperatureReading {
                 label: "Pack",
                 deci_celsius,
             }],
             flags: status_flags(status),
             notices,
+            // OperationStatus.SEC không nằm trong trait SmartBattery chuẩn; adapter
+            // riêng của chip (đã đọc thanh ghi đó cho cờ/cell) điền trường này.
+            security: None,
         })
     }
 }

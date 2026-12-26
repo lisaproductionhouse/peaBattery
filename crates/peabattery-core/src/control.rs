@@ -1,119 +1,85 @@
-//! Điều khiển sạc — bề mặt chung cho mọi bộ sạc, khớp với trait chuẩn
-//! `embedded_batteries(_async)::charger::Charger` (`charging_current`,
-//! `charging_voltage`), và cổng kiểm soát mọi lệnh ghi đó.
+//! Bề mặt **bảo mật**: mọi dòng chip SBS của TI đều có cùng mô hình ba mức
+//! (Sealed → Unsealed → Full Access) dù khoá và lệnh cụ thể khác nhau giữa các
+//! chip, nên đây là chỗ chung, còn việc gửi khoá thật thuộc về adapter từng chip.
 
 use thiserror::Error;
 
 use crate::error::DeviceError;
 use crate::session::AccessMode;
 
-/// Đặt dòng/áp sạc. Cả hai trả giá trị chip **xác nhận** (đã lượng tử hoá/kẹp);
-/// 0 = tắt sạc.
-pub trait ChargeControl {
-    fn set_charge_current_ma(&mut self, current_ma: u16) -> Result<u16, DeviceError>;
-    fn set_charge_voltage_mv(&mut self, voltage_mv: u16) -> Result<u16, DeviceError>;
+/// Mức bảo mật hiện tại của chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SecurityState {
+    Sealed,
+    Unsealed,
+    FullAccess,
+    /// Chip báo một giá trị mà peaBattery chưa biết xếp vào đâu.
+    Unknown,
 }
 
+/// Bề mặt điều khiển bảo mật của một chip.
+pub trait SecurityControl {
+    fn security_state(&mut self) -> Result<SecurityState, DeviceError>;
+
+    /// Gửi một khoá (2 word 16-bit, theo đúng thứ tự `[thấp, cao]` của chip).
+    /// Hiệu lực của khoá phụ thuộc mức hiện tại của chip: khi đang Sealed, khoá
+    /// đúng sẽ mở ở mức Unsealed; khi đang Unsealed, gửi tiếp khoá Full Access sẽ
+    /// mở thêm một mức. Khoá sai không báo lỗi — gọi lại [`Self::security_state`]
+    /// sau đó để biết có đổi mức hay không.
+    fn send_access_key(&mut self, key: [u16; 2]) -> Result<(), DeviceError>;
+
+    /// Niêm phong lại (Sealed), bất kể đang ở mức nào.
+    fn seal(&mut self) -> Result<(), DeviceError>;
+}
+
+/// Lệnh bảo mật người dùng yêu cầu qua [`crate::SessionHandle::send_security_command`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChargeSetting {
-    CurrentMa(u16),
-    VoltageMv(u16),
-}
-
-impl ChargeSetting {
-    pub fn value(self) -> u16 {
-        match self {
-            Self::CurrentMa(value) | Self::VoltageMv(value) => value,
-        }
-    }
-}
-
-/// Giới hạn an toàn lấy từ **pack thật** (loại cell, số cell), không phải từ chip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChargeLimits {
-    pub max_current_ma: u16,
-    pub max_voltage_mv: u16,
+pub enum SecurityCommand {
+    SendAccessKey([u16; 2]),
+    Seal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ControlError {
-    #[error("access mode does not allow writes")]
+    #[error("access mode does not allow security commands")]
     NotInControlMode,
-    #[error("no pack limits configured")]
-    NoLimits,
-    #[error("above the pack limit of {limit}")]
-    AboveLimit { limit: u16 },
-    #[error("this chip has no charge control")]
+    #[error("this chip has no security control")]
     Unsupported,
     #[error(transparent)]
     Device(#[from] DeviceError),
 }
 
-/// Quyết định một lệnh có được phép ghi không. Tắt sạc (0) là chiều an toàn nên
-/// không cần giới hạn, nhưng vẫn cần chế độ `Control`.
-pub fn authorize(
-    setting: ChargeSetting,
-    access: AccessMode,
-    limits: Option<ChargeLimits>,
-) -> Result<(), ControlError> {
+/// Mọi lệnh bảo mật đều cần `AccessMode::Control`: đây là hành động người dùng
+/// chủ động chọn làm, không phải thứ session tự ý thử.
+pub fn authorize(access: AccessMode) -> Result<(), ControlError> {
     if access < AccessMode::Control {
-        return Err(ControlError::NotInControlMode);
+        Err(ControlError::NotInControlMode)
+    } else {
+        Ok(())
     }
-    if setting.value() == 0 {
-        return Ok(());
-    }
-    let limits = limits.ok_or(ControlError::NoLimits)?;
-    let limit = match setting {
-        ChargeSetting::CurrentMa(_) => limits.max_current_ma,
-        ChargeSetting::VoltageMv(_) => limits.max_voltage_mv,
-    };
-    if setting.value() > limit {
-        return Err(ControlError::AboveLimit { limit });
-    }
-    Ok(())
 }
 
 pub(crate) fn apply(
-    target: &mut dyn ChargeControl,
-    setting: ChargeSetting,
-) -> Result<u16, DeviceError> {
-    match setting {
-        ChargeSetting::CurrentMa(value) => target.set_charge_current_ma(value),
-        ChargeSetting::VoltageMv(value) => target.set_charge_voltage_mv(value),
+    target: &mut dyn SecurityControl,
+    command: SecurityCommand,
+) -> Result<SecurityState, DeviceError> {
+    match command {
+        SecurityCommand::SendAccessKey(key) => target.send_access_key(key)?,
+        SecurityCommand::Seal => target.seal()?,
     }
+    target.security_state()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const LIMITS: ChargeLimits = ChargeLimits {
-        max_current_ma: 3_000,
-        max_voltage_mv: 16_800,
-    };
-
     #[test]
-    fn writes_need_control_mode_and_pack_limits() {
-        use AccessMode::{Control, Maintain, ObserveOnly};
-        let current = ChargeSetting::CurrentMa(2_000);
-        for mode in [ObserveOnly, Maintain] {
-            assert_eq!(
-                authorize(current, mode, Some(LIMITS)),
-                Err(ControlError::NotInControlMode)
-            );
-        }
+    fn only_control_mode_authorizes_security_commands() {
         assert_eq!(
-            authorize(current, Control, None),
-            Err(ControlError::NoLimits)
+            authorize(AccessMode::ObserveOnly),
+            Err(ControlError::NotInControlMode)
         );
-        assert_eq!(authorize(current, Control, Some(LIMITS)), Ok(()));
-        assert_eq!(
-            authorize(ChargeSetting::VoltageMv(17_000), Control, Some(LIMITS)),
-            Err(ControlError::AboveLimit { limit: 16_800 })
-        );
-        assert_eq!(
-            authorize(ChargeSetting::CurrentMa(0), Control, None),
-            Ok(())
-        );
+        assert_eq!(authorize(AccessMode::Control), Ok(()));
     }
 }

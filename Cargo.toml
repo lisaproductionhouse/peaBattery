@@ -13,6 +13,9 @@ publish = false
 peabattery-core = { path = "crates/peabattery-core" }
 peabattery-sim = { path = "crates/peabattery-sim" }
 peabattery-proto = { path = "crates/peabattery-proto" }
+peabattery-link = { path = "crates/peabattery-link" }
+peabattery-adapters = { path = "crates/peabattery-adapters" }
+peabattery-chip-bq40z50 = { path = "crates/peabattery-chip-bq40z50" }
 thiserror = "2"
 async-channel = "2"
 embedded-hal = "1"

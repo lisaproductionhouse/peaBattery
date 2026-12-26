@@ -26,45 +26,14 @@ impl GaugeScenario {
     ];
 }
 
-/// Kịch bản của bộ sạc giả lập.
-///
-/// Đổi kịch bản được coi như host lập trình lại bộ sạc: dòng sạc được bật lại và
-/// watchdog được làm mới.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum ChargerScenario {
-    /// Adapter 20 V/3 A, tải nhẹ: sạc CC → CV → xong.
-    #[default]
-    Charge,
-    /// Tải hệ thống vượt công suất adapter: vòng giới hạn dòng vào hoạt động,
-    /// pin cấp bù phần thiếu.
-    InputLimited,
-    /// Rút adapter: pin cấp toàn bộ cho hệ thống.
-    BatteryOnly,
-    /// Có adapter nhưng sạc bị cấm.
-    Inhibited,
-    /// Điện áp adapter vượt ngưỡng ACOV: bộ chuyển đổi tắt, báo lỗi.
-    AdapterOvervoltage,
-}
-
-impl ChargerScenario {
-    pub const ALL: [Self; 5] = [
-        Self::Charge,
-        Self::InputLimited,
-        Self::BatteryOnly,
-        Self::Inhibited,
-        Self::AdapterOvervoltage,
-    ];
-}
-
 #[derive(Debug, Clone, Copy)]
 struct State {
     gauge: GaugeScenario,
-    charger: ChargerScenario,
     link_up: bool,
 }
 
-/// Tay cầm điều khiển các thiết bị giả lập từ bên ngoài (UI, test); chia sẻ được
-/// giữa các luồng. Mọi bản sao cùng điều khiển cùng một bộ thiết bị.
+/// Tay cầm điều khiển đồng hồ pin giả lập từ bên ngoài (UI, test); chia sẻ được
+/// giữa các luồng. Mọi bản sao cùng điều khiển cùng một thiết bị.
 #[derive(Debug, Clone)]
 pub struct SimControl {
     state: Arc<Mutex<State>>,
@@ -75,7 +44,6 @@ impl Default for SimControl {
         Self {
             state: Arc::new(Mutex::new(State {
                 gauge: GaugeScenario::default(),
-                charger: ChargerScenario::default(),
                 link_up: true,
             })),
         }
@@ -93,14 +61,6 @@ impl SimControl {
 
     pub fn set_gauge_scenario(&self, scenario: GaugeScenario) {
         self.lock().gauge = scenario;
-    }
-
-    pub fn charger_scenario(&self) -> ChargerScenario {
-        self.lock().charger
-    }
-
-    pub fn set_charger_scenario(&self, scenario: ChargerScenario) {
-        self.lock().charger = scenario;
     }
 
     /// `false` = mô phỏng mất liên lạc: mọi lần đọc trả `DeviceError::Timeout`.

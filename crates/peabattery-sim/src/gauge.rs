@@ -1,11 +1,11 @@
-//! Đồng hồ đo pin giả lập (lớp `FuelGauge`).
+//! Đồng hồ đo pin giả lập.
 
 use std::time::{Duration, SystemTime};
 
 use peabattery_core::{
-    Capability, Chip, ChipDescriptor, ChipInfo, ClassInfo, DeviceClass, DeviceError, Direction,
-    GaugeReadings, InfoItem, PackInfo, Severity, StatusFlag, Telemetry, TelemetryBody,
-    TemperatureReading,
+    Capability, Chip, ChipDescriptor, ChipInfo, ControlError, DeviceError, Direction,
+    GaugeReadings, InfoItem, PackInfo, SecurityControl, SecurityState, Severity, StatusFlag,
+    Telemetry, TemperatureReading,
 };
 
 use crate::control::{GaugeScenario, SimControl};
@@ -59,7 +59,13 @@ const FLAG_OTD: StatusFlag = StatusFlag {
     severity: Severity::Fault,
 };
 
-static CAPABILITIES: [Capability; 1] = [Capability::Telemetry];
+static CAPABILITIES: [Capability; 2] = [Capability::Telemetry, Capability::SecurityModes];
+
+/// Khoá bảo mật mặc định của bộ mô phỏng. Đây **không phải** giá trị mặc định
+/// thật của TI — mỗi pack có khoá riêng do nhà sản xuất đặt — chỉ để tiện bấm
+/// thử luồng unseal/full access mà không phải gõ tay lúc phát triển.
+pub const DEMO_UNSEAL_KEY: [u16; 2] = [0x1234, 0x5678];
+pub const DEMO_FULL_ACCESS_KEY: [u16; 2] = [0x8765, 0x4321];
 
 /// Cấu hình pack giả lập.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +80,8 @@ pub struct SimGaugeConfig {
     pub time: TimeMode,
     /// Hạt giống cho nhiễu đo; cùng hạt giống → cùng kết quả.
     pub seed: u64,
+    pub unseal_key: [u16; 2],
+    pub full_access_key: [u16; 2],
 }
 
 impl Default for SimGaugeConfig {
@@ -86,6 +94,8 @@ impl Default for SimGaugeConfig {
             initial_soc: 0.62,
             time: TimeMode::Realtime { speed: 60.0 },
             seed: 0x9E37_79B9_7F4A_7C15,
+            unseal_key: DEMO_UNSEAL_KEY,
+            full_access_key: DEMO_FULL_ACCESS_KEY,
         }
     }
 }
@@ -139,6 +149,7 @@ pub struct SimGauge {
     current_ma: f32,
     temperature_c: f32,
     cell_offsets_mv: Vec<f32>,
+    security: SecurityState,
 }
 
 impl SimGauge {
@@ -155,7 +166,6 @@ impl SimGauge {
                 id: crate::registry::GAUGE_ID,
                 vendor: "peaBattery",
                 model: "Gauge (sim)",
-                class: DeviceClass::FuelGauge,
                 revision: None,
                 capabilities: &CAPABILITIES,
             },
@@ -165,6 +175,7 @@ impl SimGauge {
             current_ma: 0.0,
             temperature_c: AMBIENT_C,
             cell_offsets_mv: vec![0.0; cells],
+            security: SecurityState::Sealed,
             control,
             config,
         }
@@ -269,10 +280,10 @@ impl SimGauge {
         );
         Telemetry {
             taken_at: SystemTime::now(),
-            body: TelemetryBody::Gauge(readings),
+            readings,
             temperatures: vec![
                 TemperatureReading {
-                    label: "Cell",
+                    label: "Pack",
                     deci_celsius: deci(self.temperature_c),
                 },
                 TemperatureReading {
@@ -282,6 +293,7 @@ impl SimGauge {
             ],
             flags,
             notices: Vec::new(),
+            security: Some(self.security),
         }
     }
 
@@ -322,7 +334,7 @@ impl Chip for SimGauge {
                     format!("{} mAh", self.config.design_capacity_mah),
                 ),
             ],
-            class: ClassInfo::Gauge(pack),
+            pack,
         })
     }
 
@@ -332,6 +344,48 @@ impl Chip for SimGauge {
         self.step(dt);
         Ok(self.telemetry())
     }
+
+    fn security_control(&mut self) -> Option<&mut dyn SecurityControl> {
+        Some(self)
+    }
+}
+
+/// Giống BQ40Z50: khoá sai không gây lỗi bus, chỉ không đổi mức; Seal luôn về
+/// Sealed bất kể đang ở mức nào.
+impl SecurityControl for SimGauge {
+    fn security_state(&mut self) -> Result<SecurityState, DeviceError> {
+        self.ensure_link()?;
+        Ok(self.security)
+    }
+
+    fn send_access_key(&mut self, key: [u16; 2]) -> Result<(), DeviceError> {
+        self.ensure_link()?;
+        self.security = match self.security {
+            SecurityState::Sealed if key == self.config.unseal_key => SecurityState::Unsealed,
+            SecurityState::Unsealed if key == self.config.full_access_key => {
+                SecurityState::FullAccess
+            }
+            other => other,
+        };
+        Ok(())
+    }
+
+    fn seal(&mut self) -> Result<(), DeviceError> {
+        self.ensure_link()?;
+        self.security = SecurityState::Sealed;
+        Ok(())
+    }
+}
+
+/// Nhỏ gọn cho UI/test: xin quyền rồi gửi khoá, bỏ qua các lỗi không áp dụng
+/// được cho chip mô phỏng (không có bus thật nên không có [`ControlError::Device`]).
+pub fn try_send_access_key(
+    chip: &mut dyn Chip,
+    key: [u16; 2],
+) -> Result<SecurityState, ControlError> {
+    let target = chip.security_control().ok_or(ControlError::Unsupported)?;
+    target.send_access_key(key).map_err(ControlError::Device)?;
+    target.security_state().map_err(ControlError::Device)
 }
 
 #[cfg(test)]
@@ -348,13 +402,6 @@ mod tests {
         SimGauge::with_control(config, control)
     }
 
-    fn readings(telemetry: &Telemetry) -> &GaugeReadings {
-        match &telemetry.body {
-            TelemetryBody::Gauge(readings) => readings,
-            TelemetryBody::Charger(_) => panic!("expected gauge telemetry"),
-        }
-    }
-
     fn flag_ids(telemetry: &Telemetry) -> Vec<&'static str> {
         telemetry.flags.iter().map(|f| f.id).collect()
     }
@@ -367,13 +414,13 @@ mod tests {
             chip.poll().unwrap();
         }
         let later = chip.poll().unwrap();
-        let (a, b) = (readings(&first), readings(&later));
-        assert!(b.relative_soc_pct < a.relative_soc_pct);
-        assert!(b.pack_voltage_mv < a.pack_voltage_mv);
-        assert_eq!(b.direction(), Direction::Discharging);
-        assert_eq!(b.cell_voltages_mv.len(), 4);
+        assert!(later.readings.relative_soc_pct < first.readings.relative_soc_pct);
+        assert!(later.readings.pack_voltage_mv < first.readings.pack_voltage_mv);
+        assert_eq!(later.readings.direction(), Direction::Discharging);
+        assert_eq!(later.readings.cell_voltages_mv.len(), 4);
         assert!(flag_ids(&later).contains(&"DSG"));
-        assert!(b.time_to_empty_min.is_some());
+        assert!(later.readings.time_to_empty_min.is_some());
+        assert_eq!(later.security, Some(SecurityState::Sealed));
     }
 
     #[test]
@@ -387,7 +434,7 @@ mod tests {
         };
         let mut chip = SimGauge::with_control(config, control);
         let mut last = chip.poll().unwrap();
-        assert_eq!(readings(&last).direction(), Direction::Charging);
+        assert_eq!(last.readings.direction(), Direction::Charging);
         for _ in 0..400 {
             last = chip.poll().unwrap();
             if flag_ids(&last).contains(&"FC") {
@@ -395,13 +442,8 @@ mod tests {
             }
         }
         assert!(flag_ids(&last).contains(&"FC"), "never reached full");
-        assert_eq!(readings(&last).direction(), Direction::Idle);
-        assert!(
-            readings(&last)
-                .cell_voltages_mv
-                .iter()
-                .all(|&mv| mv <= 4_250)
-        );
+        assert_eq!(last.readings.direction(), Direction::Idle);
+        assert!(last.readings.cell_voltages_mv.iter().all(|&mv| mv <= 4_250));
     }
 
     #[test]
@@ -433,13 +475,13 @@ mod tests {
         for _ in 0..10 {
             last = chip.poll().unwrap();
         }
-        assert!(readings(&last).cell_stats().unwrap().delta_mv() >= 85);
+        assert!(last.readings.cell_stats().unwrap().delta_mv() >= 85);
 
         control.set_gauge_scenario(GaugeScenario::Idle);
         for _ in 0..10 {
             last = chip.poll().unwrap();
         }
-        assert!(readings(&last).cell_stats().unwrap().delta_mv() < 15);
+        assert!(last.readings.cell_stats().unwrap().delta_mv() < 15);
     }
 
     #[test]
@@ -474,9 +516,40 @@ mod tests {
             cell_count: 9,
             ..Default::default()
         });
-        match chip.identify().unwrap().class {
-            ClassInfo::Gauge(pack) => assert_eq!(pack.cell_count, 4),
-            ClassInfo::Charger(_) => panic!("expected gauge info"),
-        }
+        assert_eq!(chip.identify().unwrap().pack.cell_count, 4);
+    }
+
+    #[test]
+    fn wrong_key_does_not_change_state_right_key_unseals_then_full_access_then_reseal() {
+        let mut chip = gauge(GaugeScenario::Idle);
+        assert_eq!(chip.security_state().unwrap(), SecurityState::Sealed);
+
+        chip.send_access_key([0, 0]).unwrap();
+        assert_eq!(
+            chip.security_state().unwrap(),
+            SecurityState::Sealed,
+            "wrong key, no change"
+        );
+
+        chip.send_access_key(DEMO_UNSEAL_KEY).unwrap();
+        assert_eq!(chip.security_state().unwrap(), SecurityState::Unsealed);
+
+        chip.send_access_key(DEMO_UNSEAL_KEY).unwrap(); // không phải khoá full access
+        assert_eq!(chip.security_state().unwrap(), SecurityState::Unsealed);
+
+        chip.send_access_key(DEMO_FULL_ACCESS_KEY).unwrap();
+        assert_eq!(chip.security_state().unwrap(), SecurityState::FullAccess);
+
+        chip.seal().unwrap();
+        assert_eq!(chip.security_state().unwrap(), SecurityState::Sealed);
+    }
+
+    #[test]
+    fn try_send_access_key_helper_goes_through_the_chip_trait() {
+        let mut chip: Box<dyn Chip> = Box::new(gauge(GaugeScenario::Idle));
+        assert_eq!(
+            try_send_access_key(&mut *chip, DEMO_UNSEAL_KEY),
+            Ok(SecurityState::Unsealed)
+        );
     }
 }

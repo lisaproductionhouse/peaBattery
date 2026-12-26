@@ -1,10 +1,8 @@
-//! Thiết bị I²C mô phỏng ở **mức thanh ghi**: chạy được *driver thật* của chip
-//! trên nó (trực tiếp hoặc qua cầu nối mô phỏng), không cần mạch.
+//! Thiết bị I²C mô phỏng ở **mức thanh ghi/lệnh**: chạy được *driver thật* của
+//! chip trên nó (trực tiếp hoặc qua cầu nối mô phỏng), không cần mạch.
 
 use embedded_hal::i2c::{ErrorType, I2c, Operation};
 use peabattery_core::{BusError, I2cTransport, TransportCaps};
-
-use crate::bq25773_regs::REGISTERS;
 
 /// Thiết bị I²C tối giản: nhận chuỗi ghi, trả chuỗi đọc.
 pub trait I2cDevice: Send {
@@ -24,9 +22,9 @@ impl SimI2cBus {
         self
     }
 
-    /// Bus có sẵn một BQ25773 ở địa chỉ 0x6B.
-    pub fn bq25773() -> Self {
-        Self::default().with_device(Bq25773Registers::ADDRESS, Bq25773Registers::default())
+    /// Bus có sẵn một đồng hồ pin SBS ở địa chỉ 0x0B.
+    pub fn bq40z50() -> Self {
+        Self::default().with_device(Bq40z50Gauge::ADDRESS, Bq40z50Gauge::default())
     }
 }
 
@@ -67,155 +65,185 @@ impl I2cTransport for SimI2cBus {
     }
 }
 
-const CHARGE_CURRENT: usize = 0x02;
-const CHARGE_VOLTAGE: usize = 0x04;
-
-/// Bản đồ thanh ghi BQ25773: con trỏ tự tăng, thanh ghi 16-bit little-endian, bit
-/// chỉ đọc không ghi được, cùng quirk của `CHARGE_VOLTAGE` (ghi 0 = giữ nguyên áp
-/// và đưa dòng sạc về 0) và giới hạn 5000–23000 mV.
-pub struct Bq25773Registers {
-    memory: [u8; 256],
-    read_only: [bool; 256],
-    pointer: u8,
-}
-
-impl Bq25773Registers {
-    pub const ADDRESS: u8 = 0x6B;
-
-    fn word(&self, address: usize) -> u16 {
-        u16::from_le_bytes([self.memory[address], self.memory[address + 1]])
-    }
-
-    fn set_word(&mut self, address: usize, value: u16) {
-        self.memory[address..address + 2].copy_from_slice(&value.to_le_bytes());
-    }
-}
-
-impl Default for Bq25773Registers {
-    fn default() -> Self {
-        let mut memory = [0; 256];
-        let mut read_only = [false; 256];
-        for (address, size, reset, ro) in REGISTERS {
-            let at = usize::from(address);
-            let bytes = reset.to_le_bytes();
-            for offset in 0..usize::from(size) {
-                memory[at + offset] = bytes[offset];
-                read_only[at + offset] = ro;
-            }
-        }
-        Self {
-            memory,
-            read_only,
-            pointer: 0,
-        }
-    }
-}
-
-impl I2cDevice for Bq25773Registers {
-    fn write(&mut self, data: &[u8]) {
-        let Some((&register, values)) = data.split_first() else {
-            return;
-        };
-        self.pointer = register;
-        if values.is_empty() {
-            return;
-        }
-        let previous_voltage = self.word(CHARGE_VOLTAGE);
-        let mut address = register;
-        for &value in values {
-            if !self.read_only[usize::from(address)] {
-                self.memory[usize::from(address)] = value;
-            }
-            address = address.wrapping_add(1);
-        }
-        if usize::from(register) == CHARGE_VOLTAGE && values.len() == 2 {
-            match self.word(CHARGE_VOLTAGE) {
-                0 => {
-                    self.set_word(CHARGE_VOLTAGE, previous_voltage);
-                    self.set_word(CHARGE_CURRENT, 0);
-                }
-                raw => self.set_word(CHARGE_VOLTAGE, raw.clamp(5_000, 23_000) & !0b11),
-            }
-        }
-    }
-
-    fn read(&mut self, buffer: &mut [u8]) {
-        for byte in buffer {
-            *byte = self.memory[usize::from(self.pointer)];
-            self.pointer = self.pointer.wrapping_add(1);
-        }
-    }
-}
-
-/// Đồng hồ pin theo chuẩn Smart Battery (SBS) ở mức lệnh SMBus: đọc word ở mã
-/// lệnh 0x00–0x23, chuỗi (0x20–0x22) theo kiểu *block read* (byte độ dài đứng
-/// trước). Đủ để chạy driver SBS thật như `bq40z50-rx`.
-pub struct SbsBattery {
-    words: [u16; 0x24],
+/// Đồng hồ pin theo chuẩn Smart Battery (SBS) ở mức lệnh SMBus, đủ để chạy
+/// driver SBS thật (`bq40z50-rx`):
+///
+/// - Lệnh word chuẩn (0x00–0x3F): ghi/đọc 2 byte trực tiếp tại một con trỏ lệnh
+///   tự tăng, không byte độ dài — đúng cách `bq40z50-rx` 0.9.0 truy cập (xem
+///   `AsyncRegisterInterface` trong mã nguồn của nó).
+/// - Chuỗi (0x20–0x22): *block read* có byte độ dài đứng trước, theo quy ước
+///   SBS cho dữ liệu dạng chuỗi.
+/// - Thanh ghi mở rộng 32-bit (SafetyStatus 0x51, PfStatus 0x53,
+///   OperationStatus 0x54): đọc trực tiếp 4 byte, cũng không byte độ dài.
+/// - `ManufacturerBlockAccess` (0x44): chỉ cài đúng phần cần cho bảo mật — lệnh
+///   `Seal` (subcommand 0x0044) và cơ chế gửi khoá 2-word mà `unseal_fg`/
+///   `send_access_key` của driver dùng cho cả Unseal lẫn Full Access. **Cách
+///   nhận diện "hai word liên tiếp là một khoá" ở đây là suy luận hợp lý của
+///   peaBattery để mô phỏng, không phải tài liệu nội bộ của TI** — cần xác
+///   nhận lại hành vi này trên phần cứng thật.
+pub struct Bq40z50Gauge {
+    words: [u16; 0x40],
     command: u8,
+    sec: u8, // 0=Reserved 1=FullAccess 2=Unsealed 3=Sealed — khớp OperationStatus.SEC
+    unseal_key: [u16; 2],
+    full_access_key: [u16; 2],
+    pending_key_word: Option<u16>,
 }
 
-impl SbsBattery {
+const MAC_CMD: u8 = 0x44;
+const MAC_SEAL: u16 = 0x0030;
+const REG_SAFETY_STATUS: u8 = 0x51;
+const REG_PF_STATUS: u8 = 0x53;
+const REG_OPERATION_STATUS: u8 = 0x54;
+
+impl Bq40z50Gauge {
     pub const ADDRESS: u8 = 0x0B;
     pub const MANUFACTURER: &'static str = "Texas Instruments";
     pub const DEVICE_NAME: &'static str = "bq40z50";
     pub const CHEMISTRY: &'static str = "LION";
 
-    /// Đặt giá trị một word (ví dụ để giả lập cờ trong BatteryStatus 0x16).
+    /// Đặt giá trị một word thường (SBS 0x00–0x3F, ví dụ CellVoltage1 = 0x3F).
     pub fn with_word(mut self, command: u8, value: u16) -> Self {
         if let Some(word) = self.words.get_mut(usize::from(command)) {
             *word = value;
         }
         self
     }
-}
 
-impl Default for SbsBattery {
-    fn default() -> Self {
-        let battery = Self {
-            words: [0; 0x24],
-            command: 0,
-        };
-        battery
-            .with_word(0x08, 2_982) // Temperature, 0,1 K
-            .with_word(0x09, 14_812) // Voltage, mV
-            .with_word(0x0A, (-1_820_i16) as u16) // Current, mA
-            .with_word(0x0D, 62) // RelativeStateOfCharge, %
-            .with_word(0x0F, 2_976) // RemainingCapacity, mAh
-            .with_word(0x10, 4_800) // FullChargeCapacity, mAh
-            .with_word(0x11, 98) // RunTimeToEmpty, phút
-            .with_word(0x13, u16::MAX) // AverageTimeToFull: không áp dụng
-            .with_word(0x16, 0x00C0) // BatteryStatus: INIT | DSG
-            .with_word(0x17, 112) // CycleCount
-            .with_word(0x18, 5_000) // DesignCapacity, mAh
-            .with_word(0x19, 14_400) // DesignVoltage, mV
-            .with_word(0x1C, 1) // SerialNumber
+    /// Đặt khoá Unseal/Full Access của thiết bị giả lập này (mặc định khớp
+    /// [`crate::gauge::DEMO_UNSEAL_KEY`]/[`crate::gauge::DEMO_FULL_ACCESS_KEY`]).
+    pub fn with_keys(mut self, unseal: [u16; 2], full_access: [u16; 2]) -> Self {
+        self.unseal_key = unseal;
+        self.full_access_key = full_access;
+        self
+    }
+
+    fn security_state(&self) -> u8 {
+        self.sec
+    }
+
+    fn write_word(&mut self, command: u8, value: u16) {
+        if let Some(word) = self.words.get_mut(usize::from(command)) {
+            *word = value;
+        }
+    }
+
+    /// Một word được ghi vào MAC (0x44). Trả `true` nếu đó là một subcommand
+    /// "biết trước" (xử lý ngay), `false` nếu có thể là một nửa khoá bảo mật.
+    fn handle_mac_subcommand(&mut self, subcommand: u16) -> bool {
+        match subcommand {
+            MAC_SEAL => {
+                self.sec = 3; // Sealed
+                self.pending_key_word = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_mac_write(&mut self, subcommand: u16) {
+        if self.handle_mac_subcommand(subcommand) {
+            return;
+        }
+        match self.pending_key_word.take() {
+            None => self.pending_key_word = Some(subcommand), // chờ word thứ hai
+            Some(lower) => {
+                let key = [lower, subcommand];
+                self.sec = match self.sec {
+                    3 if key == self.unseal_key => 2,      // Sealed → Unsealed
+                    2 if key == self.full_access_key => 1, // Unsealed → FullAccess
+                    other => other,                        // khoá sai: giữ nguyên
+                };
+            }
+        }
     }
 }
 
-impl I2cDevice for SbsBattery {
+impl Default for Bq40z50Gauge {
+    fn default() -> Self {
+        let mut battery = Self {
+            words: [0; 0x40],
+            command: 0,
+            sec: 3, // Sealed khi mới cấp nguồn
+            unseal_key: crate::gauge::DEMO_UNSEAL_KEY,
+            full_access_key: crate::gauge::DEMO_FULL_ACCESS_KEY,
+            pending_key_word: None,
+        };
+        battery.write_word(0x08, 2_982); // Temperature, 0,1 K
+        battery.write_word(0x09, 14_812); // Voltage, mV
+        battery.write_word(0x0A, (-1_820_i16) as u16); // Current, mA
+        battery.write_word(0x0D, 62); // RelativeStateOfCharge, %
+        battery.write_word(0x0F, 2_976); // RemainingCapacity, mAh
+        battery.write_word(0x10, 4_800); // FullChargeCapacity, mAh
+        battery.write_word(0x11, 98); // RunTimeToEmpty, phút
+        battery.write_word(0x13, u16::MAX); // AverageTimeToFull: không áp dụng
+        battery.write_word(0x16, 0x00C0); // BatteryStatus: INIT | DSG
+        battery.write_word(0x17, 112); // CycleCount
+        battery.write_word(0x18, 5_000); // DesignCapacity, mAh
+        battery.write_word(0x19, 14_400); // DesignVoltage, mV
+        battery.write_word(0x1C, 1); // SerialNumber
+        battery.write_word(0x3C, 3_695); // CellVoltage4, mV
+        battery.write_word(0x3D, 3_705); // CellVoltage3, mV
+        battery.write_word(0x3E, 3_700); // CellVoltage2, mV
+        battery.write_word(0x3F, 3_712); // CellVoltage1, mV
+        battery
+    }
+}
+
+impl I2cDevice for Bq40z50Gauge {
     fn write(&mut self, data: &[u8]) {
-        if let Some(&command) = data.first() {
-            self.command = command;
+        let Some((&command, rest)) = data.split_first() else {
+            return;
+        };
+        self.command = command;
+        if command == MAC_CMD {
+            // [0x44, len=2, subcmd_lsb, subcmd_msb] — len chỉ con số cố định ở
+            // driver này nên không cần đọc lại, chỉ cần 2 byte dữ liệu cuối.
+            if let [_len, lsb, msb] = *rest {
+                self.handle_mac_write(u16::from_le_bytes([lsb, msb]));
+            }
+            return;
+        }
+        if rest.len() == 2 {
+            self.write_word(command, u16::from_le_bytes([rest[0], rest[1]]));
         }
     }
 
     fn read(&mut self, buffer: &mut [u8]) {
-        let text = match self.command {
-            0x20 => Some(Self::MANUFACTURER),
-            0x21 => Some(Self::DEVICE_NAME),
-            0x22 => Some(Self::CHEMISTRY),
-            _ => None,
-        };
         buffer.fill(0xFF); // chủ đọc quá dữ liệu thì thấy bus thả nổi
-        if let Some(text) = text {
-            let block = std::iter::once(text.len() as u8).chain(text.bytes());
-            for (slot, byte) in buffer.iter_mut().zip(block) {
-                *slot = byte;
+        match self.command {
+            0x20..=0x22 => {
+                let text = match self.command {
+                    0x20 => Self::MANUFACTURER,
+                    0x21 => Self::DEVICE_NAME,
+                    _ => Self::CHEMISTRY,
+                };
+                let block = std::iter::once(text.len() as u8).chain(text.bytes());
+                for (slot, byte) in buffer.iter_mut().zip(block) {
+                    *slot = byte;
+                }
             }
-        } else if let Some(word) = self.words.get(usize::from(self.command)) {
-            for (slot, byte) in buffer.iter_mut().zip(word.to_le_bytes()) {
-                *slot = byte;
+            REG_SAFETY_STATUS | REG_PF_STATUS => {
+                let n = buffer.len().min(4);
+                buffer[..n].fill(0);
+            }
+            REG_OPERATION_STATUS => {
+                // SEC nằm ở bit 8..10 (byte 1, bit 0..2) của thanh ghi 32-bit.
+                let word = [0, self.security_state(), 0, 0];
+                for (slot, byte) in buffer.iter_mut().zip(word) {
+                    *slot = byte;
+                }
+            }
+            MAC_CMD => {
+                // Không có phản hồi MAC nào cần đọc lại trong tập lệnh hiện hỗ trợ
+                // (Seal không trả dữ liệu; khoá cũng vậy) — để giá trị thả nổi.
+            }
+            _ => {
+                if let Some(&word) = self.words.get(usize::from(self.command)) {
+                    for (slot, byte) in buffer.iter_mut().zip(word.to_le_bytes()) {
+                        *slot = byte;
+                    }
+                }
             }
         }
     }
@@ -225,37 +253,85 @@ impl I2cDevice for SbsBattery {
 mod tests {
     use super::*;
 
-    fn read16(bus: &mut SimI2cBus, register: u8) -> u16 {
+    fn read16(bus: &mut SimI2cBus, command: u8) -> u16 {
         let mut buffer = [0; 2];
-        I2c::write_read(bus, 0x6B, &[register], &mut buffer).unwrap();
+        I2c::write_read(bus, Bq40z50Gauge::ADDRESS, &[command], &mut buffer).unwrap();
         u16::from_le_bytes(buffer)
     }
 
-    #[test]
-    fn reset_values_and_ids_match_the_register_map() {
-        let mut bus = SimI2cBus::bq25773();
-        let mut ids = [0; 2];
-        I2c::write_read(&mut bus, 0x6B, &[0x2E], &mut ids).unwrap();
-        assert_eq!(ids, [0x40, 0x09]);
+    fn operation_status_sec(bus: &mut SimI2cBus) -> u8 {
+        let mut buffer = [0; 4];
+        I2c::write_read(
+            bus,
+            Bq40z50Gauge::ADDRESS,
+            &[REG_OPERATION_STATUS],
+            &mut buffer,
+        )
+        .unwrap();
+        buffer[1] & 0b111
+    }
+
+    fn send_key(bus: &mut SimI2cBus, word: u16) {
+        I2c::write(
+            bus,
+            Bq40z50Gauge::ADDRESS,
+            &[MAC_CMD, 2, word as u8, (word >> 8) as u8],
+        )
+        .unwrap();
     }
 
     #[test]
-    fn read_only_registers_ignore_writes_and_unknown_address_nacks() {
-        let mut bus = SimI2cBus::bq25773();
-        I2c::write(&mut bus, 0x6B, &[0x2E, 0x00]).unwrap();
-        let mut id = [0];
-        I2c::write_read(&mut bus, 0x6B, &[0x2E], &mut id).unwrap();
-        assert_eq!(id, [0x40]);
-        assert_eq!(I2c::write(&mut bus, 0x0B, &[0]), Err(BusError::Nack));
+    fn reads_standard_words_and_block_strings() {
+        let mut bus = SimI2cBus::bq40z50();
+        assert_eq!(read16(&mut bus, 0x09), 14_812);
+        assert_eq!(read16(&mut bus, 0x0A) as i16, -1_820);
+        assert_eq!(read16(&mut bus, 0x3F), 3_712, "CellVoltage1");
+
+        let mut name = [0_u8; 32];
+        I2c::write_read(&mut bus, Bq40z50Gauge::ADDRESS, &[0x21], &mut name).unwrap();
+        assert_eq!(usize::from(name[0]), Bq40z50Gauge::DEVICE_NAME.len());
+        assert_eq!(
+            &name[1..1 + usize::from(name[0])],
+            Bq40z50Gauge::DEVICE_NAME.as_bytes()
+        );
     }
 
     #[test]
-    fn zero_charge_voltage_disables_charge_current_instead() {
-        let mut bus = SimI2cBus::bq25773();
-        I2c::write(&mut bus, 0x6B, &[0x04, 0x38, 0x31]).unwrap(); // 12600 mV
-        I2c::write(&mut bus, 0x6B, &[0x02, 0xD0, 0x07]).unwrap();
-        I2c::write(&mut bus, 0x6B, &[0x04, 0x00, 0x00]).unwrap();
-        assert_eq!(read16(&mut bus, 0x04), 12_600);
-        assert_eq!(read16(&mut bus, 0x02), 0);
+    fn unknown_address_nacks() {
+        assert_eq!(
+            I2c::write(&mut SimI2cBus::bq40z50(), 0x10, &[0]),
+            Err(BusError::Nack)
+        );
+    }
+
+    #[test]
+    fn starts_sealed_wrong_key_does_nothing_right_key_unseals_then_full_access() {
+        let mut bus = SimI2cBus::bq40z50();
+        assert_eq!(operation_status_sec(&mut bus), 3, "Sealed on power-up");
+
+        send_key(&mut bus, 0);
+        send_key(&mut bus, 0);
+        assert_eq!(
+            operation_status_sec(&mut bus),
+            3,
+            "wrong key must not change SEC"
+        );
+
+        let [lower, upper] = crate::gauge::DEMO_UNSEAL_KEY;
+        send_key(&mut bus, lower);
+        send_key(&mut bus, upper);
+        assert_eq!(operation_status_sec(&mut bus), 2, "Unsealed");
+
+        let [lower, upper] = crate::gauge::DEMO_FULL_ACCESS_KEY;
+        send_key(&mut bus, lower);
+        send_key(&mut bus, upper);
+        assert_eq!(operation_status_sec(&mut bus), 1, "FullAccess");
+
+        I2c::write(&mut bus, Bq40z50Gauge::ADDRESS, &[MAC_CMD, 2, 0x30, 0x00]).unwrap(); // Seal
+        assert_eq!(
+            operation_status_sec(&mut bus),
+            3,
+            "Seal always returns to Sealed"
+        );
     }
 }

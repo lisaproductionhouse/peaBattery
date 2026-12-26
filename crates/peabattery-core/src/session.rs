@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 use crate::chip::{ChipDescriptor, ChipFactory};
-use crate::control::{self, ChargeLimits, ChargeSetting, ControlError};
+use crate::control::{self, ControlError, SecurityCommand, SecurityState};
 use crate::error::DeviceError;
 use crate::telemetry::{ChipInfo, Telemetry};
 
@@ -25,10 +25,8 @@ pub enum AccessMode {
     /// Chỉ đọc. Không có byte nào được ghi vào chip.
     #[default]
     ObserveOnly,
-    /// Cho phép chip tự "duy trì" (làm mới watchdog, bật ADC...) — xem
-    /// [`crate::Chip::maintain`].
-    Maintain,
-    /// Cho phép thay đổi cấu hình (sẽ dùng ở các bước sau).
+    /// Cho phép lệnh bảo mật (gửi khoá, niêm phong lại) và các thao tác ghi khác
+    /// sau này (data flash...).
     Control,
 }
 
@@ -40,8 +38,6 @@ pub struct SessionConfig {
     /// Số lần đọc lỗi liên tiếp trước khi coi là mất liên lạc.
     pub max_consecutive_errors: u32,
     pub access: AccessMode,
-    /// Giới hạn của pack thật; `None` = từ chối mọi lệnh đặt dòng/áp khác 0.
-    pub charge_limits: Option<ChargeLimits>,
 }
 
 impl SessionConfig {
@@ -54,7 +50,6 @@ impl Default for SessionConfig {
             poll_interval: Duration::from_millis(500),
             max_consecutive_errors: 5,
             access: AccessMode::default(),
-            charge_limits: None,
         }
     }
 }
@@ -79,13 +74,12 @@ pub enum SessionEvent {
         info: ChipInfo,
     },
     Telemetry(Telemetry),
-    /// Chip vừa thực hiện một việc duy trì có ghi; chuỗi là *id* việc đó (xem
-    /// [`crate::Chip::maintain`]) để UI ghi nhật ký.
-    Maintenance(&'static str),
-    /// Kết quả một lệnh điều khiển; `Ok` là giá trị chip xác nhận.
-    ControlResult {
-        setting: ChargeSetting,
-        outcome: Result<u16, ControlError>,
+    /// Kết quả một lệnh bảo mật; `Ok` là mức bảo mật **sau khi** thực hiện lệnh
+    /// (khoá sai không gây lỗi bus, nên đây là cách duy nhất biết lệnh có hiệu
+    /// lực hay không).
+    SecurityResult {
+        command: SecurityCommand,
+        outcome: Result<SecurityState, ControlError>,
     },
     /// Lỗi tạm thời, session vẫn chạy.
     Warning(DeviceError),
@@ -96,7 +90,7 @@ enum Command {
     Stop,
     SetPollInterval(Duration),
     SetAccess(AccessMode),
-    SetCharge(ChargeSetting),
+    SendSecurity(SecurityCommand),
 }
 
 /// Tay cầm điều khiển session. Thả nó = yêu cầu dừng.
@@ -112,14 +106,14 @@ impl SessionHandle {
         let _ = self.commands.send(Command::SetPollInterval(interval));
     }
 
-    /// Đổi quyền ghi; có hiệu lực từ chu kỳ kế tiếp.
+    /// Đổi quyền ghi; có hiệu lực từ lệnh/chu kỳ kế tiếp.
     pub fn set_access_mode(&self, mode: AccessMode) {
         let _ = self.commands.send(Command::SetAccess(mode));
     }
 
-    /// Đặt dòng/áp sạc; kết quả về qua [`SessionEvent::ControlResult`].
-    pub fn set_charge(&self, setting: ChargeSetting) {
-        let _ = self.commands.send(Command::SetCharge(setting));
+    /// Gửi một lệnh bảo mật; kết quả về qua [`SessionEvent::SecurityResult`].
+    pub fn send_security_command(&self, command: SecurityCommand) {
+        let _ = self.commands.send(Command::SendSecurity(command));
     }
 
     /// Yêu cầu dừng, không chờ.
@@ -214,39 +208,18 @@ fn run(
                 interval = new_interval.max(SessionConfig::MIN_POLL_INTERVAL);
                 next_poll = next_poll.min(Instant::now() + interval);
             }
-            Ok(Command::SetAccess(mode)) => {
-                access = mode;
-                next_poll = Instant::now(); // áp dụng ngay ở lần đọc kế tiếp
-            }
-            Ok(Command::SetCharge(setting)) => {
-                let outcome =
-                    control::authorize(setting, access, config.charge_limits).and_then(|()| {
-                        let target = chip.charge_control().ok_or(ControlError::Unsupported)?;
-                        Ok(control::apply(target, setting)?)
-                    });
-                if !emit(SessionEvent::ControlResult { setting, outcome }) {
+            Ok(Command::SetAccess(mode)) => access = mode,
+            Ok(Command::SendSecurity(command)) => {
+                let outcome = control::authorize(access).and_then(|()| {
+                    let target = chip.security_control().ok_or(ControlError::Unsupported)?;
+                    Ok(control::apply(target, command)?)
+                });
+                if !emit(SessionEvent::SecurityResult { command, outcome }) {
                     return;
                 }
                 next_poll = Instant::now(); // đọc lại ngay để thấy hiệu lực
             }
             Err(RecvTimeoutError::Timeout) => {
-                if access >= AccessMode::Maintain {
-                    match chip.maintain() {
-                        Ok(Some(what)) => {
-                            if !emit(SessionEvent::Maintenance(what)) {
-                                return;
-                            }
-                        }
-                        Ok(None) => {}
-                        // Không tính vào số lỗi liên tiếp: nếu bus hỏng thật thì
-                        // `poll` ngay sau đó cũng lỗi và sẽ leo thang.
-                        Err(error) => {
-                            if !emit(SessionEvent::Warning(error)) {
-                                return;
-                            }
-                        }
-                    }
-                }
                 match chip.poll() {
                     Ok(telemetry) => {
                         consecutive_errors = 0;
@@ -276,37 +249,36 @@ fn run(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::SystemTime;
 
     use super::*;
-    use crate::chip::{Capability, Chip, DeviceClass};
+    use crate::chip::{Capability, Chip};
+    use crate::control::SecurityControl;
     use crate::gauge::{GaugeReadings, PackInfo};
-    use crate::telemetry::{ClassInfo, TelemetryBody};
 
     struct StubChip {
         descriptor: ChipDescriptor,
         /// Từ lần đọc thứ `fail_from` trở đi trả lỗi.
         fail_from: usize,
         reads: usize,
-        maintain_calls: Arc<AtomicUsize>,
+        security: SecurityState,
+        correct_key: [u16; 2],
     }
 
     impl StubChip {
-        fn boxed(fail_from: usize, maintain_calls: Arc<AtomicUsize>) -> Box<dyn Chip> {
+        fn boxed(fail_from: usize) -> Box<dyn Chip> {
             Box::new(Self {
                 descriptor: ChipDescriptor {
                     id: "stub",
                     vendor: "test",
                     model: "Stub",
-                    class: DeviceClass::FuelGauge,
                     revision: None,
-                    capabilities: &[Capability::Telemetry, Capability::Maintenance],
+                    capabilities: &[Capability::Telemetry, Capability::SecurityModes],
                 },
                 fail_from,
                 reads: 0,
-                maintain_calls,
+                security: SecurityState::Sealed,
+                correct_key: [0x1234, 0x5678],
             })
         }
     }
@@ -319,10 +291,10 @@ mod tests {
         fn identify(&mut self) -> Result<ChipInfo, DeviceError> {
             Ok(ChipInfo {
                 identity: vec![],
-                class: ClassInfo::Gauge(PackInfo {
+                pack: PackInfo {
                     cell_count: 4,
-                    ..PackInfo::default()
-                }),
+                    ..Default::default()
+                },
             })
         }
 
@@ -333,21 +305,39 @@ mod tests {
             }
             Ok(Telemetry {
                 taken_at: SystemTime::UNIX_EPOCH,
-                body: TelemetryBody::Gauge(GaugeReadings {
+                readings: GaugeReadings {
                     pack_voltage_mv: 14_800,
                     cell_voltages_mv: vec![3700; 4],
                     relative_soc_pct: Some(50),
                     ..GaugeReadings::default()
-                }),
+                },
                 temperatures: vec![],
                 flags: vec![],
                 notices: vec![],
+                security: Some(self.security),
             })
         }
 
-        fn maintain(&mut self) -> Result<Option<&'static str>, DeviceError> {
-            self.maintain_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Some("stub maintenance"))
+        fn security_control(&mut self) -> Option<&mut dyn SecurityControl> {
+            Some(self)
+        }
+    }
+
+    impl SecurityControl for StubChip {
+        fn security_state(&mut self) -> Result<SecurityState, DeviceError> {
+            Ok(self.security)
+        }
+
+        fn send_access_key(&mut self, key: [u16; 2]) -> Result<(), DeviceError> {
+            if key == self.correct_key && self.security == SecurityState::Sealed {
+                self.security = SecurityState::Unsealed;
+            }
+            Ok(())
+        }
+
+        fn seal(&mut self) -> Result<(), DeviceError> {
+            self.security = SecurityState::Sealed;
+            Ok(())
         }
     }
 
@@ -356,12 +346,7 @@ mod tests {
             poll_interval: Duration::from_millis(20),
             max_consecutive_errors,
             access,
-            charge_limits: None,
         }
-    }
-
-    fn counter() -> Arc<AtomicUsize> {
-        Arc::new(AtomicUsize::new(0))
     }
 
     fn next(rx: &async_channel::Receiver<SessionEvent>) -> SessionEvent {
@@ -377,11 +362,20 @@ mod tests {
         }
     }
 
+    fn next_security_outcome(
+        rx: &async_channel::Receiver<SessionEvent>,
+    ) -> Result<SecurityState, ControlError> {
+        loop {
+            if let SessionEvent::SecurityResult { outcome, .. } = next(rx) {
+                return outcome;
+            }
+        }
+    }
+
     #[test]
     fn connects_streams_and_stops_on_request() {
-        let calls = counter();
         let (handle, rx) = spawn(
-            Box::new(move || Ok(StubChip::boxed(usize::MAX, calls))),
+            Box::new(|| Ok(StubChip::boxed(usize::MAX))),
             config(3, AccessMode::ObserveOnly),
         )
         .unwrap();
@@ -414,9 +408,8 @@ mod tests {
 
     #[test]
     fn escalates_after_consecutive_errors() {
-        let calls = counter();
         let (handle, rx) = spawn(
-            Box::new(move || Ok(StubChip::boxed(1, calls))),
+            Box::new(|| Ok(StubChip::boxed(1))),
             config(3, AccessMode::ObserveOnly),
         )
         .unwrap();
@@ -440,9 +433,8 @@ mod tests {
 
     #[test]
     fn thread_exits_when_receiver_is_dropped() {
-        let calls = counter();
         let (handle, rx) = spawn(
-            Box::new(move || Ok(StubChip::boxed(usize::MAX, calls))),
+            Box::new(|| Ok(StubChip::boxed(usize::MAX))),
             config(3, AccessMode::ObserveOnly),
         )
         .unwrap();
@@ -451,48 +443,30 @@ mod tests {
     }
 
     #[test]
-    fn observe_only_never_calls_maintain_and_access_can_change_at_runtime() {
-        let calls = counter();
-        let probe = Arc::clone(&calls);
+    fn security_commands_need_control_mode_and_wrong_key_leaves_state_unchanged() {
         let (handle, rx) = spawn(
-            Box::new(move || Ok(StubChip::boxed(usize::MAX, calls))),
+            Box::new(|| Ok(StubChip::boxed(usize::MAX))),
             config(3, AccessMode::ObserveOnly),
         )
         .unwrap();
+        next_telemetry(&rx);
 
-        for _ in 0..3 {
-            next_telemetry(&rx);
-        }
+        handle.send_security_command(SecurityCommand::SendAccessKey([0, 0]));
         assert_eq!(
-            probe.load(Ordering::SeqCst),
-            0,
-            "ObserveOnly must not write"
+            next_security_outcome(&rx),
+            Err(ControlError::NotInControlMode)
         );
 
-        handle.set_access_mode(AccessMode::Maintain);
-        let mut saw_maintenance = false;
-        for _ in 0..20 {
-            if matches!(next(&rx), SessionEvent::Maintenance("stub maintenance")) {
-                saw_maintenance = true;
-                break;
-            }
-        }
-        assert!(saw_maintenance);
-        assert!(probe.load(Ordering::SeqCst) >= 1);
-
-        handle.set_access_mode(AccessMode::ObserveOnly);
-        for _ in 0..3 {
-            next_telemetry(&rx); // lệnh đã chắc chắn được xử lý
-        }
-        let settled = probe.load(Ordering::SeqCst);
-        for _ in 0..3 {
-            next_telemetry(&rx);
-        }
+        handle.set_access_mode(AccessMode::Control);
+        handle.send_security_command(SecurityCommand::SendAccessKey([0, 0]));
         assert_eq!(
-            probe.load(Ordering::SeqCst),
-            settled,
-            "no maintenance after going back"
+            next_security_outcome(&rx),
+            Ok(SecurityState::Sealed),
+            "wrong key must not change the state, and must not be a bus error"
         );
+
+        handle.send_security_command(SecurityCommand::SendAccessKey([0x1234, 0x5678]));
+        assert_eq!(next_security_outcome(&rx), Ok(SecurityState::Unsealed));
         handle.stop_and_join();
     }
 }

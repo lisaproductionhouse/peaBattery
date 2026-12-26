@@ -1,14 +1,16 @@
 //! Ranh giới giữa **adapter chip** và **đường truyền**.
 //!
-//! Các driver chip hiện có (`bq25773`, `bq40z50-rx`) đều viết trên
-//! `embedded-hal-async`. Vì vậy mỗi adapter nhận một [`BusHandle`] — thứ cài
-//! `embedded_hal_async::i2c::I2c` (và cả bản blocking) — và không cần biết phía
-//! sau là cầu ESP32-C3, bộ mô phỏng hay thứ gì khác.
+//! Driver chip hiện có (`bq40z50-rx`) viết trên `embedded-hal-async`. Vì vậy
+//! mỗi adapter nhận một [`BusHandle`] — thứ cài `embedded_hal_async::i2c::I2c`
+//! (và cả bản blocking) — và không cần biết phía sau là cầu ESP32-C3, bộ mô
+//! phỏng hay thứ gì khác.
 //!
 //! Phía sau [`BusHandle`] là một [`I2cTransport`] đồng bộ, dùng được qua `dyn`.
-//! Một *giao dịch* I²C luôn được chuyển nguyên khối (không tách, không xen kẽ):
-//! datasheet BQ25773 yêu cầu ghi thanh ghi 16-bit là một lần ghi LSB→MSB liền
-//! nhau, và tách ra sẽ làm lệnh bị bỏ qua.
+//! Một *giao dịch* I²C luôn được chuyển nguyên khối (không tách, không xen
+//! kẽ): cơ chế gửi khoá bảo mật của BQ40Z50 cần hai lệnh ghi liên tiếp không
+//! bị xen bởi giao dịch khác (xem `peabattery-chip-bq40z50` và
+//! `peabattery-sim::i2c`), và nói chung tách một giao dịch nhiều bước ra làm
+//! đôi có thể khiến chip hiểu sai lệnh.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

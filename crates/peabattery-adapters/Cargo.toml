@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Adapter dùng chung cho driver cài trait chuẩn embedded-batteries(-async)"
+description = "Adapter dùng chung cho driver cài trait chuẩn embedded-batteries-async::SmartBattery"
 
 [dependencies]
 peabattery-core.workspace = true
@@ -13,9 +13,7 @@ embedded-hal-async.workspace = true
 pollster.workspace = true
 
 [dev-dependencies]
-async-channel.workspace = true
 peabattery-sim.workspace = true
-bq25773 = "0.3"
 bq40z50-rx = { version = "0.9", features = ["r5"] }
 
 [lints]

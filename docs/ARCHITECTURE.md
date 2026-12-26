@@ -1,64 +1,70 @@
 # Kiến trúc peaBattery
 
+## 0. Phạm vi
+
+peaBattery **không dùng để sạc**. Mục đích: đọc số đo của pack Li-ion và chuyển mức bảo mật
+(Sealed → Unsealed → Full Access) của đồng hồ pin (gas gauge), qua một board cầu nối thay được. Chip đầu
+tiên: TI BQ40Z50. (Bộ sạc TI BQ25773 từng được thử ở một bước trước đó; mã cho nó đã gỡ bỏ, nhưng kiến trúc
+hai trục — chip và board — vẫn giữ nguyên nên việc đó không ảnh hưởng gì tới phần còn lại.)
+
 ## 1. Hai trục độc lập: chip và board
 
-- **Chip**: nhiều dòng, bắt đầu với bộ sạc TI BQ25773; sau này thêm nhiều bộ sạc khác và đồng hồ pin (BQ40Z50).
+- **Chip**: đồng hồ pin TI (BQ40Z50 trước, các dòng SBS khác sau — xem §3).
 - **Board cầu nối**: ít nhất ESP32, CP2112, Arduino Uno; ứng dụng không phụ thuộc cứng vào board nào.
 
-Thêm chip không đụng board, thêm board không đụng chip, và cả hai không đụng UI (trừ khi thêm *lớp* thiết bị mới).
+Thêm chip không đụng board, thêm board không đụng chip, và cả hai không đụng UI.
 
 ```
- peabattery-app (GPUI): trang theo LỚP thiết bị
-        │ SessionEvent ▲ / lệnh ▼
+ peabattery-app (GPUI)
+        │ SessionEvent ▲ / lệnh (AccessMode, SecurityCommand) ▼
  peabattery-core: session ── dyn Chip ◄── Registry<ChipSpec>        (trục chip)
-                              │ adapter riêng từng chip ── peabattery-adapters (trait chuẩn)
+                              │
+              ┌───────────────┴────────────────┐
+   peabattery-adapters (SmartBattery chuẩn)   peabattery-chip-bq40z50 (BQ40Z50 thật)
+   peabattery-sim (mô phỏng, cả hai mức)        │
                               ▼ BusHandle: embedded-hal(-async) I2c
                   I2cTransport + TransportCaps ◄── BackendRegistry  (trục board)
                    │                    │
-     peabattery-link (giao thức chung)  backend CP2112 (sau này, HID)
+     peabattery-link (giao thức chung)  backend CP2112 (chưa viết, chỗ cắm đã có)
      ESP32-C3 · Arduino Uno · RP2040...
 ```
 
-## 2. Lớp thiết bị và mô hình số đo
+## 2. Mô hình số đo
 
-`Telemetry` là phong bì chung: `body` (`Charger` | `Gauge`), nhiệt độ, `flags` (cờ của chip), `notices` (vì sao
-một số đo vắng mặt). Bộ sạc và đồng hồ pin không dùng chung một struct "vạn năng" vì dữ liệu khác hẳn: bộ sạc có
-đầu vào / hệ thống / pin và giai đoạn sạc; đồng hồ pin có cell, SOC, SOH. Số đo đặc thù của chip đi vào
-`extras` và UI chỉ hiển thị.
-
-UI chọn trang theo lớp. **Thêm một bộ sạc mới không phải sửa UI.**
+`Telemetry` ôm `readings: GaugeReadings` (điện áp pack, dòng, SOC, SOH, dung lượng, chu kỳ, thời gian còn
+lại, điện áp từng cell), `temperatures`, `flags` (cờ của chip), `notices` (vì sao một số đo vắng mặt), và
+`security: Option<SecurityState>` — mức bảo mật đọc **miễn phí** cùng telemetry thường (TI gói nó trong
+`OperationStatus`), không cần lệnh riêng chỉ để xem.
 
 ## 3. Trục chip
 
-- `Chip`: `descriptor` · `identify` · `poll` (không bao giờ ghi) · `maintain` (ghi "duy trì", có kiểm soát).
+- `Chip`: `descriptor` · `identify` · `poll` (không bao giờ ghi) · `security_control` (tuỳ chọn).
+- `SecurityControl`: `security_state` · `send_access_key([u16;2])` · `seal()`. Khoá sai **không** báo lỗi bus —
+  chỉ không đổi mức; gọi lại `security_state()` sau mỗi lệnh là cách duy nhất biết có tác dụng hay không.
+- `AccessMode`: `ObserveOnly` (mặc định, chỉ đọc) hoặc `Control` (cho phép lệnh bảo mật). Session kiểm tra qua
+  `control::authorize` trước khi chạm vào `SecurityControl` — chốt ghi duy nhất.
 - `ChipSpec` = mô tả tĩnh + cách gắn (`Virtual` | `I2c { default_address }`) + hàm mở; đăng ký vào `Registry`.
-- `Capability` quyết định UI bật/tắt gì, không `if chip == ...`.
-- Trait đồng bộ, một luồng mỗi session; driver async (`bq25773`, `bq40z50-rx`) bọc bằng `block_on` trong adapter.
+- `Capability` quyết định UI bật/tắt gì (`SecurityModes`, `Registers`, `DataFlash`...).
 
-**Thêm chip:** (1) crate `peabattery-chip-<tên>` cài `Chip` trên driver; (2) đổi số đo/cờ về mô hình của lớp;
-(3) đăng ký `ChipSpec`; (4) test trên bộ mô phỏng mức thanh ghi.
+### Hai tầng dùng chung
 
-Các bộ sạc TI cùng họ (BQ25710/13/20/23/73) giống nhau về *khái niệm* nhiều hơn về *bản đồ thanh ghi* (và khác
-giao thức: SMBus 0x09 hoặc I²C 0x6B), nên dùng chung mô hình `ChargerReadings`, mỗi chip một adapter. Chỉ tách
-mã chung khi đã thấy lặp lại thật.
+- **`peabattery-adapters`**: lớp chung trên trait chuẩn `embedded_batteries_async::smart_battery::SmartBattery`.
+  `SmartBatteryChip<B>` cho ngay identify/poll cơ bản (điện áp pack, dòng, SOC, chuỗi nhận dạng, cờ
+  `BatteryStatus`) với **bất kỳ** driver nào cài trait này — không cần biết chip cụ thể.
+- **`peabattery-chip-bq40z50`**: adapter thật, *bọc thêm* lên trên `SmartBatteryChip` (gọi `base.poll()` rồi bổ
+  sung) những gì SBS chuẩn không có: điện áp từng cell (`CellVoltage1..4`), ba thanh ghi trạng thái mở rộng
+  của TI (`SafetyStatus` 0x51, `PfStatus` 0x53, `OperationStatus` 0x54 — cũng là nơi lấy `SEC`/mức bảo mật),
+  và bề mặt `SecurityControl` qua `unseal_fg`/`seal_fg` của driver.
 
-## 3b. Trait chuẩn `embedded-batteries`
+**Revision chọn lúc build, không phải lúc chạy.** `bq40z50-rx` sinh một kiểu Rust khác nhau cho mỗi revision
+(R1/R3/R4/R5 — Cargo feature `r1`/`r3`/`r4`/`r5` của `peabattery-chip-bq40z50`, mặc định `r5`). `SmartBattery`
+của nó có `async fn` nên không `dyn`-an toàn; chọn lúc chạy cần viết tay forwarding cho khoảng 30 phương thức
+across 4 kiểu — chưa có phần cứng r1/r3/r4 để xác nhận một bản forwarding như vậy trả đúng dữ liệu, nên
+peaBattery chọn cách chắc hơn: build riêng cho revision cần dùng.
 
-Hai driver hiện có cài `embedded-batteries-async` 0.3.4 (bản async của bộ trait chuẩn). `peabattery-adapters`
-viết phần chung một lần trên các trait đó:
-
-| Trait chuẩn | Được gì ngay | Phần vẫn phải viết riêng |
-|---|---|---|
-| `SmartBattery` | `SmartBatteryChip`: nhận dạng, áp/dòng pack, SOC, dung lượng, thời gian, cờ BatteryStatus | điện áp từng cell, thanh ghi mở rộng, data flash |
-| `Charger` | `StandardDriver`: đặt dòng/áp sạc, chip trả giá trị xác nhận | **toàn bộ telemetry** (trait chỉ có hai lệnh ghi), watchdog, ADC, cờ |
-
-Lưu ý khi thêm driver:
-
-- Trait quy ước chuỗi tên kết thúc bằng NUL, nhưng `bq40z50-rx` 0.9.0 trả nguyên *block read* SMBus (byte độ dài
-  đứng trước). `sbs_string` nhận cả hai; có test ghi lại hành vi này.
-- Driver chỉ cài bản *blocking* cần một lớp bọc nhỏ sang bản async (chưa viết vì chưa có driver nào như vậy).
-- Các feature `r1/r3/r4/r5` của `bq40z50-rx` không loại trừ nhau (mỗi revision một kiểu), nên có thể chọn
-  revision lúc chạy.
+**Thêm chip (chip SBS khác hoặc đồng hồ pin hãng khác):** nếu driver cài `SmartBattery` chuẩn, chỉ cần crate
+mới gọi `SmartBatteryChip::new` + đăng ký `ChipSpec` — không cần động vào core hay UI. Muốn thêm phần đặc thù
+(cell riêng lẻ, bảo mật kiểu khác) thì viết thêm như `peabattery-chip-bq40z50` đã làm.
 
 ## 4. Trục board
 
@@ -68,49 +74,50 @@ Lưu ý khi thêm driver:
 - Quét I²C bằng đọc 1 byte nên chạy được trên mọi board, không cần lệnh riêng trong giao thức.
 
 Hai họ board: **lập trình được** (ESP32, Uno, RP2040...) chạy firmware nói chung một giao thức
-([BRIDGE_PROTOCOL](BRIDGE_PROTOCOL.md)) → một backend; **cầu cố định** (CP2112...) có giao thức riêng → mỗi loại
-một crate backend. App chỉ đăng ký backend lúc khởi động; backend là feature tuỳ chọn khi build.
+([BRIDGE_PROTOCOL](BRIDGE_PROTOCOL.md)) → một backend (`peabattery-link::SerialBridgeBackend`, đã viết); **cầu
+cố định** (CP2112...) có giao thức riêng (USB HID, không phải cổng nối tiếp) → mỗi loại một crate backend
+**chưa viết** — `BackendRegistry` đã đủ chỗ cắm, chỉ cần thêm một crate cài `Backend`.
 
-## 5. Session và cổng ghi
+Vì hai trục độc lập: đổi trọng tâm từ chip này sang chip khác (như lần pivot sang BQ40Z50) không phải sửa gì
+ở `peabattery-proto`, `peabattery-link`, hay firmware ESP32-C3 — chỉ ví dụ `bridge_probe` đổi địa chỉ/lệnh dò.
 
-Mọi truy cập chip đi qua một luồng (bus tuần tự). `AccessMode` là chốt duy nhất cho việc ghi:
+## 5. UI đọc được chip theo hai cách
 
-| Chế độ | Được làm |
-|---|---|
-| `ObserveOnly` (mặc định) | chỉ `poll` |
-| `Maintain` | thêm `maintain` (BQ25773: bật ADC, làm mới watchdog) |
-| `Control` | thay đổi cấu hình (Bước 5) |
+`peabattery-app` có công tắc "Mô phỏng | Qua board". Mô phỏng dùng `peabattery-sim::SimGauge` (có kịch bản
+SOC/nhiệt độ và bảo mật, không cần phần cứng). Qua board: liệt kê cổng nối tiếp (`BackendRegistry::enumerate`),
+mở (`Backend::open`, chạy trong luồng session vì có thể chặn vài giây), rồi dựng `Bq40z50Chip` trên `BusHandle`
+trả về. Số cell nhập tay (1–4) vì SBS không tự báo số cell.
 
-`maintain` không bao giờ đổi dòng/áp sạc.
+Khoá Unseal/Full Access khi dùng board thật: **chưa có ô nhập khoá** (chỉ có khoá demo cho chip mô phỏng) —
+xem ROADMAP. Nút "Niêm phong lại" thì dùng được với cả hai nguồn vì không cần khoá.
 
-Lệnh đặt dòng/áp (`SessionHandle::set_charge`) phải qua `control::authorize`: cần `Control` **và** giới hạn của
-pack (`ChargeLimits`); chưa khai giới hạn thì chỉ cho tắt sạc (ghi 0). Kết quả trả về là giá trị chip xác nhận.
-
-## 6. BQ25773: những điểm định hình thiết kế (theo datasheet và `device.ddsl`)
-
-- **ADC tắt sau cấp nguồn** → không thể vừa "chỉ đọc" vừa có điện áp/dòng nếu chưa ai bật; UI nói rõ và để
-  người dùng chọn `Maintain`.
-- **Watchdog 175 s** (tắt/5/88/175 s): hết hạn thì dòng sạc về 0, ADC và OTG tắt. Làm mới bằng `WD_RST`, ghi
-  `CHARGE_VOLTAGE`/`CHARGE_CURRENT`, hoặc cập nhật `WDTMR_ADJ`.
-- Thanh ghi 16-bit phải ghi **LSB rồi MSB trong một giao dịch**; ghi MSB trước bị bỏ qua → cầu nối không được
-  tách hay xen giao dịch.
-- Thang đo dòng phụ thuộc điện trở cảm biến (bit `RSNS_RSR`/`RSNS_RAC`) → cần "hồ sơ board" và cảnh báo khi bit
-  không khớp phần cứng.
-- `MANUFACTURE_ID` 0x40, `DEVICE_ID` 0x09 ở 0x2E/0x2F → dùng để dò chip.
-- Nếu trên bus còn một chủ khác (EC của máy), công cụ nên giữ `ObserveOnly`.
-
-## 7. Ghi cấu hình an toàn (Bước 5)
-
-Đã có: cổng quyền + giới hạn pack, ghi qua trait `Charger`, nhận giá trị xác nhận. Còn lại cho Bước 5: nhập hồ
-sơ pack trên UI, hộp xác nhận, lưu giá trị cũ, nhật ký, và đọc lại so sánh cho các tham số ngoài trait. Với data flash của BQ40Z50 (ghi theo khối ≤ 32 byte,
-không nguyên tử) thêm sao lưu cả vùng và khôi phục toàn vùng.
-
-## 8. Mô phỏng và kiểm thử
+## 6. Mô phỏng và kiểm thử
 
 | Tầng | Dùng để |
 |---|---|
-| `SimCharger` / `SimGauge` (mức `Chip`) | phát triển UI, test session |
-| `Bq25773Registers`, `SbsBattery` (mức thanh ghi/lệnh) + driver thật | test adapter không cần mạch |
+| `SimGauge` (mức `Chip`) | phát triển UI, test session — có kịch bản SOC/nhiệt độ **và** bảo mật (khoá demo) |
+| `Bq40z50Gauge` (mức thanh ghi/lệnh I²C, `peabattery_sim::i2c`) | chạy **driver `bq40z50-rx` thật** không cần mạch |
 | Cầu mô phỏng (`serve` + `MemoryLink`) | test giao thức, giới hạn board nhỏ, mất/trễ phản hồi |
 
-Chưa kiểm chứng: cửa sổ GPUI thật (chỉ biên dịch + clippy), phần cứng thật, firmware ESP32-C3.
+`peabattery-chip-bq40z50` test trên `Bq40z50Gauge` (mức thanh ghi) cho cả luồng đọc số đo lẫn luồng bảo mật
+đầy đủ (khoá sai → không đổi; khoá đúng → Unsealed → FullAccess; Seal → về Sealed). `peabattery-link` test
+driver thật xuyên suốt qua giao thức cầu nối. Chưa kiểm chứng: cửa sổ GPUI thật (chỉ biên dịch + clippy), phần
+cứng thật, firmware ESP32-C3.
+
+## 7. Một lỗi đáng ghi lại
+
+Khi viết `Bq40z50Gauge`, subcommand MAC của lệnh `Seal` ban đầu bị gán nhầm là `0x0044` (trùng với byte lệnh
+MAC 0x44 — dễ nhầm khi tính tay). Giá trị đúng, tính từ hằng số trong mã nguồn đã sinh của `bq40z50-rx`
+(`let address = self.base_address + 4468736;`, rồi suy ra subcommand từ `(address>>8)&0xFF` và `address&0xFF`),
+là `0x0030`. Bài học: đừng suy luận địa chỉ MAC bằng tay — tính bằng công cụ, và test xuyên suốt với driver
+thật mới bắt được loại lỗi "có vẻ hợp lý nhưng sai" này (test ở mức thuần logic, tự mình viết cả hai phía,
+đã không phát hiện ra).
+
+## 8. Giả định cần xác nhận
+
+| # | Giả định | Vì sao |
+|---|---|---|
+| A1 | Cách nhận diện "hai word liên tiếp là một khoá" (Sealed/Unsealed) trong `Bq40z50Gauge` là suy luận hợp lý của peaBattery, không phải tài liệu nội bộ của TI. | TI không công khai cơ chế chính xác; driver chỉ gọi đúng 2 lệnh ghi, không có gì xác nhận ngược. |
+| A2 | Mức điện áp I²C của BQ40Z50 (có chịu được Arduino Uno 5 V không) chưa được xác nhận — chưa có datasheet BQ40Z50 trong tài liệu dự án. | Khác với BQ25773 (đã xác nhận 1,2–3,3 V từ datasheet), ở đây peaBattery **mặc định thận trọng**: giả sử cần mạch dịch mức, như mọi IC I²C low-voltage khác, cho đến khi có datasheet xác nhận. |
+| A3 | Số cell không tự báo qua SBS nên phải nhập tay. | SBS không có lệnh "số cell". |
+| A4 | Mỗi lần một pack, một chip, một bus I²C không có chủ khác cạnh tranh. | Chưa tính tới nhiều chủ trên cùng bus. |

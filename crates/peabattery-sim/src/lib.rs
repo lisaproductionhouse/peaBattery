@@ -1,26 +1,24 @@
-//! Thiết bị giả lập cho peaBattery.
+//! Đồng hồ pin giả lập cho peaBattery.
 //!
 //! Dùng để phát triển UI khi chưa cắm mạch và để test tất định toàn bộ luồng
-//! `chip → session → UI`:
+//! `chip → session → UI`, bảo mật (seal/unseal/full access) bao gồm:
 //!
-//! - [`SimCharger`]: bộ sạc kiểu BQ25773 (giai đoạn sạc, vòng giới hạn dòng vào,
-//!   ADC phải bật, watchdog 175 s) — chính những đặc điểm khiến việc đọc bộ sạc
-//!   khác với đọc đồng hồ pin.
-//! - [`SimGauge`]: đồng hồ pin 1–4 cell (SOC, điện áp từng cell, nhiệt độ).
+//! - [`SimGauge`]: đồng hồ pin 1–4 cell ([`Chip`](peabattery_core::Chip) mức cao,
+//!   có kịch bản SOC/nhiệt độ và bảo mật) — dùng cho UI và test session.
 //! - [`SimControl`]: đổi kịch bản và cắt/khôi phục liên lạc khi chip đang chạy.
-//! - [`register_all`]: đăng ký các chip mô phỏng vào [`peabattery_core::Registry`].
-//! - [`i2c`]: mô phỏng mức thanh ghi để chạy driver thật.
+//! - [`i2c`]: mô phỏng mức thanh ghi/lệnh I²C để chạy driver thật (`bq40z50-rx`)
+//!   không cần mạch — gồm cả cơ chế seal/unseal ở mức bus.
+//! - [`register_all`]: đăng ký đồng hồ pin mô phỏng vào [`peabattery_core::Registry`].
 
-mod bq25773_regs;
-mod charger;
 mod control;
 mod gauge;
 pub mod i2c;
 mod physics;
 mod registry;
 
-pub use charger::{SimCharger, SimChargerConfig};
-pub use control::{ChargerScenario, GaugeScenario, SimControl};
-pub use gauge::{SimGauge, SimGaugeConfig};
+pub use control::{GaugeScenario, SimControl};
+pub use gauge::{
+    DEMO_FULL_ACCESS_KEY, DEMO_UNSEAL_KEY, SimGauge, SimGaugeConfig, try_send_access_key,
+};
 pub use physics::TimeMode;
-pub use registry::{CHARGER_ID, GAUGE_ID, register_all};
+pub use registry::{GAUGE_ID, register_all};

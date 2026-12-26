@@ -13,6 +13,9 @@ path = "src/main.rs"
 [dependencies]
 peabattery-core.workspace = true
 peabattery-sim.workspace = true
+peabattery-adapters.workspace = true
+peabattery-chip-bq40z50.workspace = true
+peabattery-link.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 

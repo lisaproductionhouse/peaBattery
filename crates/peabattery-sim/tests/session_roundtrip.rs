@@ -1,14 +1,14 @@
-//! Kiểm thử xuyên suốt: chip mô phỏng → registry → session → kênh sự kiện.
+//! Kiểm thử xuyên suốt: SimGauge → registry → session → kênh sự kiện, gồm cả
+//! mất liên lạc và luồng bảo mật (unseal/full access/seal).
 
 use std::time::Duration;
 
 use peabattery_core::{
-    AccessMode, ClassInfo, DeviceError, DisconnectReason, OpenRequest, Registry, SessionConfig,
-    SessionEvent, TelemetryBody, session,
+    AccessMode, ControlError, DeviceError, DisconnectReason, OpenRequest, Registry,
+    SecurityCommand, SecurityState, SessionConfig, SessionEvent, session,
 };
-use peabattery_sim::{
-    CHARGER_ID, ChargerScenario, GAUGE_ID, GaugeScenario, SimControl, register_all,
-};
+use peabattery_sim::{DEMO_FULL_ACCESS_KEY, DEMO_UNSEAL_KEY};
+use peabattery_sim::{GAUGE_ID, GaugeScenario, SimControl, register_all};
 
 fn registry(control: &SimControl) -> Registry {
     let mut registry = Registry::new();
@@ -21,7 +21,6 @@ fn fast(access: AccessMode) -> SessionConfig {
         poll_interval: Duration::from_millis(10),
         max_consecutive_errors: 3,
         access,
-        charge_limits: None,
     }
 }
 
@@ -40,17 +39,17 @@ fn gauge_streams_and_link_loss_ends_the_session() {
     match events.recv_blocking().unwrap() {
         SessionEvent::Connected { chip, info } => {
             assert_eq!(chip.id, GAUGE_ID);
-            assert!(matches!(info.class, ClassInfo::Gauge(pack) if pack.cell_count == 4));
+            assert_eq!(info.pack.cell_count, 4);
         }
         other => panic!("expected Connected, got {other:?}"),
     }
     let mut socs = Vec::new();
     while socs.len() < 3 {
         match events.recv_blocking().unwrap() {
-            SessionEvent::Telemetry(t) => match t.body {
-                TelemetryBody::Gauge(g) => socs.push(g.relative_soc_pct.unwrap()),
-                TelemetryBody::Charger(_) => panic!("wrong class"),
-            },
+            SessionEvent::Telemetry(t) => {
+                socs.push(t.readings.relative_soc_pct.unwrap());
+                assert_eq!(t.security, Some(SecurityState::Sealed));
+            }
             other => panic!("unexpected event {other:?}"),
         }
     }
@@ -81,48 +80,44 @@ fn gauge_streams_and_link_loss_ends_the_session() {
 }
 
 #[test]
-fn charger_needs_maintain_mode_to_expose_adc_readings() {
+fn security_commands_need_control_mode_and_follow_the_sealed_unsealed_full_access_ladder() {
     let control = SimControl::default();
-    control.set_charger_scenario(ChargerScenario::Charge);
     let registry = registry(&control);
-    let spec = registry.find(CHARGER_ID).unwrap();
+    let spec = registry.find(GAUGE_ID).unwrap();
     let (handle, events) = session::spawn(
         spec.factory(OpenRequest::default()),
         fast(AccessMode::ObserveOnly),
     )
     .unwrap();
 
-    let battery_mv = |event: SessionEvent| match event {
-        SessionEvent::Telemetry(t) => match t.body {
-            TelemetryBody::Charger(c) => Some(c.battery_voltage_mv),
-            TelemetryBody::Gauge(_) => panic!("wrong class"),
-        },
-        _ => None,
-    };
-
-    assert!(matches!(
-        events.recv_blocking().unwrap(),
-        SessionEvent::Connected { .. }
-    ));
-    // Quan sát thuần: ADC tắt → không có điện áp pin.
-    let mut observed = 0;
-    while observed < 3 {
-        if let Some(mv) = battery_mv(events.recv_blocking().unwrap()) {
-            assert_eq!(mv, None);
-            observed += 1;
+    fn next_outcome(
+        events: &async_channel::Receiver<SessionEvent>,
+    ) -> Result<SecurityState, ControlError> {
+        loop {
+            if let SessionEvent::SecurityResult { outcome, .. } = events.recv_blocking().unwrap() {
+                return outcome;
+            }
         }
     }
 
-    handle.set_access_mode(AccessMode::Maintain);
-    let mut maintenance = Vec::new();
-    let mut first_reading = None;
-    while first_reading.is_none() {
-        match events.recv_blocking().unwrap() {
-            SessionEvent::Maintenance(what) => maintenance.push(what),
-            event => first_reading = battery_mv(event).flatten(),
-        }
-    }
-    assert_eq!(maintenance.first(), Some(&"enable_adc"));
-    assert!(first_reading.unwrap() > 12_000);
+    handle.send_security_command(SecurityCommand::SendAccessKey(DEMO_UNSEAL_KEY));
+    assert_eq!(next_outcome(&events), Err(ControlError::NotInControlMode));
+
+    handle.set_access_mode(AccessMode::Control);
+    handle.send_security_command(SecurityCommand::SendAccessKey([0, 0]));
+    assert_eq!(
+        next_outcome(&events),
+        Ok(SecurityState::Sealed),
+        "wrong key stays Sealed"
+    );
+
+    handle.send_security_command(SecurityCommand::SendAccessKey(DEMO_UNSEAL_KEY));
+    assert_eq!(next_outcome(&events), Ok(SecurityState::Unsealed));
+
+    handle.send_security_command(SecurityCommand::SendAccessKey(DEMO_FULL_ACCESS_KEY));
+    assert_eq!(next_outcome(&events), Ok(SecurityState::FullAccess));
+
+    handle.send_security_command(SecurityCommand::Seal);
+    assert_eq!(next_outcome(&events), Ok(SecurityState::Sealed));
     handle.stop_and_join();
 }

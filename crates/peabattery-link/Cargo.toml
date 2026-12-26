@@ -19,9 +19,10 @@ serialport = { version = "4", optional = true }
 
 [dev-dependencies]
 peabattery-sim.workspace = true
-bq25773 = "0.3"
-embedded-batteries-async = "0.3"
-pollster = "0.4"
+peabattery-adapters.workspace = true
+bq40z50-rx = { version = "0.9", features = ["r5"] }
+embedded-batteries-async.workspace = true
+pollster.workspace = true
 
 [[example]]
 name = "bridge_probe"

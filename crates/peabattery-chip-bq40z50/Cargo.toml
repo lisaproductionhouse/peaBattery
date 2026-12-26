@@ -1,0 +1,33 @@
+[package]
+name = "peabattery-chip-bq40z50"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Adapter TI BQ40Z50 cho peaBattery: điện áp cell, thanh ghi trạng thái mở rộng, bảo mật seal/unseal/full access"
+
+# bq40z50-rx chọn revision bằng Cargo feature (mỗi revision một kiểu Rust khác
+# nhau); peaBattery chọn MỘT revision lúc build (xem docs/ARCHITECTURE.md —
+# runtime switch cần dyn SmartBattery, mà trait này có async fn nên chưa object
+# -safe). Mặc định r5 (revision mới nhất trong driver).
+[features]
+default = ["r5"]
+r1 = ["bq40z50-rx/r1"]
+r3 = ["bq40z50-rx/r3"]
+r4 = ["bq40z50-rx/r4"]
+r5 = ["bq40z50-rx/r5"]
+
+[dependencies]
+peabattery-core.workspace = true
+peabattery-adapters.workspace = true
+bq40z50-rx = { version = "0.9", default-features = false }
+embedded-batteries-async.workspace = true
+embedded-hal-async.workspace = true
+pollster.workspace = true
+
+[dev-dependencies]
+peabattery-sim.workspace = true
+async-channel.workspace = true
+
+[lints]
+workspace = true

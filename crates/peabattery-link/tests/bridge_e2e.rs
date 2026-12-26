@@ -1,11 +1,11 @@
-//! Xuyên suốt: driver `bq25773` thật → BusHandle → BridgeClient → giao thức →
-//! "firmware" (Server) → BQ25773 mô phỏng mức thanh ghi.
+//! Xuyên suốt: driver `bq40z50-rx` thật → BusHandle → BridgeClient → giao thức
+//! → "firmware" (Server) → đồng hồ pin BQ40Z50 mô phỏng mức thanh ghi.
 
 use std::thread;
 use std::time::Duration;
 
-use bq25773::Bq25773;
-use embedded_batteries_async::charger::Charger;
+use bq40z50_rx::Bq40z50R5;
+use embedded_batteries_async::smart_battery::SmartBattery;
 use embedded_hal::i2c::I2c;
 use peabattery_core::{BusError, BusHandle, TransportCaps};
 use peabattery_link::{BridgeClient, MemoryLink, serve};
@@ -34,7 +34,7 @@ const UNO: BoardInfo<'static> = BoardInfo {
 fn board(info: BoardInfo<'static>) -> (BridgeClient<MemoryLink>, thread::JoinHandle<()>) {
     let (host, device) = MemoryLink::pair();
     let firmware = thread::spawn(move || {
-        serve(device, &mut SimI2cBus::bq25773(), Server::new(info)).unwrap();
+        serve(device, &mut SimI2cBus::bq40z50(), Server::new(info)).unwrap();
     });
     (
         BridgeClient::connect(host, Duration::from_secs(1)).unwrap(),
@@ -43,26 +43,18 @@ fn board(info: BoardInfo<'static>) -> (BridgeClient<MemoryLink>, thread::JoinHan
 }
 
 #[test]
-fn real_bq25773_driver_works_through_the_bridge() {
+fn real_bq40z50_driver_works_through_the_bridge() {
     let (client, firmware) = board(ESP32_C3);
     assert_eq!(client.info().board, "ESP32-C3 (sim)");
     let bus = BusHandle::new(client);
-    let mut charger = Bq25773::new(bus.clone());
+    let mut gauge = Bq40z50R5::new(bus.clone(), peabattery_adapters::BlockingDelay);
 
-    let id = block_on(charger.device.manufacture_id().read_async()).unwrap();
-    assert_eq!(id.manufacture_id(), 0x40);
-    let id = block_on(charger.device.device_id().read_async()).unwrap();
-    assert_eq!(id.device_id(), 0x09);
+    assert_eq!(block_on(gauge.voltage()).unwrap(), 14_812);
+    assert_eq!(block_on(gauge.current()).unwrap(), -1_820);
+    assert_eq!(block_on(gauge.relative_state_of_charge()).unwrap(), 62);
 
-    assert_eq!(block_on(charger.charging_voltage(16_800)).unwrap(), 16_800);
-    assert_eq!(block_on(charger.charging_current(2_000)).unwrap(), 2_000);
-    assert_eq!(block_on(charger.get_charging_current()).unwrap(), 2_000);
-    // Quirk của chip: ghi 0 V không đổi điện áp mà tắt dòng sạc.
-    assert_eq!(block_on(charger.charging_voltage(0)).unwrap(), 16_800);
-    assert_eq!(block_on(charger.get_charging_current()).unwrap(), 0);
-
-    assert_eq!(bus.scan().unwrap(), [0x6B]);
-    drop((charger, bus));
+    assert_eq!(bus.scan().unwrap(), [0x0B]);
+    drop((gauge, bus));
     firmware.join().unwrap();
 }
 
@@ -72,14 +64,18 @@ fn small_board_limits_are_enforced_before_sending() {
     let mut bus = BusHandle::new(client);
     assert_eq!(bus.capabilities().max_write, 32);
 
-    let mut block = [0x02; 34];
-    assert_eq!(bus.write(0x6B, &block), Err(BusError::Unsupported));
-    let mut current = [0; 2];
-    bus.write_read(0x6B, &[0x02], &mut current).unwrap();
-    assert_eq!(current, [0, 0], "oversized write must not reach the chip");
+    let mut block = [0x3F; 34]; // CellVoltage1 lặp lại, chỉ để kiểm tra kích thước
+    assert_eq!(bus.write(0x0B, &block), Err(BusError::Unsupported));
+    let mut voltage = [0; 2];
+    bus.write_read(0x0B, &[0x09], &mut voltage).unwrap();
+    assert_eq!(
+        voltage,
+        14_812_u16.to_le_bytes(),
+        "oversized write must not reach the chip"
+    );
 
-    block[0] = 0x02;
-    assert!(bus.write(0x6B, &block[..3]).is_ok());
+    block[0] = 0x3F;
+    assert!(bus.write(0x0B, &block[..3]).is_ok());
     drop(bus);
     firmware.join().unwrap();
 }
@@ -122,7 +118,7 @@ fn lost_and_late_replies_do_not_desynchronize() {
                 device.write_all(&stale[..len.unwrap()]).unwrap();
                 let mut reply = [0; MAX_FRAME];
                 let len = server.handle_frame(
-                    &mut SimI2cBus::bq25773(),
+                    &mut SimI2cBus::bq40z50(),
                     &frame[..frame.len() - 1],
                     &mut reply,
                 );
@@ -134,13 +130,13 @@ fn lost_and_late_replies_do_not_desynchronize() {
     let mut client = BridgeClient::connect(host, Duration::from_secs(1)).unwrap();
     client.set_timeout(Duration::from_millis(200));
     let mut bus = BusHandle::new(client);
-    let mut id = [0];
+    let mut voltage = [0; 2];
     assert_eq!(
-        bus.write_read(0x6B, &[0x2E], &mut id),
+        bus.write_read(0x0B, &[0x09], &mut voltage),
         Err(BusError::Timeout)
     );
-    bus.write_read(0x6B, &[0x2E], &mut id).unwrap();
-    assert_eq!(id, [0x40]);
+    bus.write_read(0x0B, &[0x09], &mut voltage).unwrap();
+    assert_eq!(voltage, 14_812_u16.to_le_bytes());
     assert_eq!(
         bus.capabilities(),
         TransportCaps {

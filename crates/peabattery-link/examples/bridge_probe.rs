@@ -5,12 +5,18 @@
 //! cargo run -p peabattery-link --example bridge_probe -- /dev/ttyACM0
 //! ```
 //!
-//! Bắt tay, in giới hạn của board, quét I²C, và nếu thấy thiết bị ở 0x6B thì đọc
-//! MANUFACTURE_ID/DEVICE_ID của BQ25773 (chỉ đọc, không ghi gì).
+//! Bắt tay, in giới hạn của board, quét I²C, và nếu thấy thiết bị ở 0x0B (địa
+//! chỉ SMBus chuẩn của Smart Battery) thì đọc điện áp pack (chỉ đọc, không ghi
+//! gì) để xác nhận có nói chuyện được với đồng hồ pin.
 
 use embedded_hal::i2c::I2c;
 use peabattery_core::{Backend, Endpoint};
 use peabattery_link::{SERIAL_BACKEND_ID, SerialBridgeBackend};
+
+/// SMBus command 0x09 = Voltage trong chuẩn Smart Battery.
+const SBS_VOLTAGE: u8 = 0x09;
+/// Địa chỉ 7-bit chuẩn của một Smart Battery (BQ40Z50 bao gồm).
+const SBS_GAUGE_ADDRESS: u8 = 0x0B;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = SerialBridgeBackend;
@@ -38,13 +44,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect::<Vec<_>>()
             .join(" ")
     );
-    if found.contains(&0x6B) {
-        let mut ids = [0_u8; 2];
-        opened.bus.write_read(0x6B, &[0x2E], &mut ids)?;
-        println!(
-            "0x6B: MANUFACTURE_ID=0x{:02X} DEVICE_ID=0x{:02X}",
-            ids[0], ids[1]
-        );
+    if found.contains(&SBS_GAUGE_ADDRESS) {
+        let mut raw = [0_u8; 2];
+        opened
+            .bus
+            .write_read(SBS_GAUGE_ADDRESS, &[SBS_VOLTAGE], &mut raw)?;
+        println!("0x0B: Voltage = {} mV", u16::from_le_bytes(raw));
     }
     Ok(())
 }

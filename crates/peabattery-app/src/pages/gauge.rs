@@ -9,10 +9,12 @@ use crate::{pages::common, theme, ui};
 const CELL_EMPTY_MV: f32 = 3000.0;
 const CELL_FULL_MV: f32 = 4200.0;
 
-pub fn render(telemetry: &Telemetry, readings: &GaugeReadings, pack: &PackInfo) -> Div {
+pub fn render(telemetry: &Telemetry, pack: &PackInfo) -> Div {
+    let readings = &telemetry.readings;
     div()
         .flex()
         .flex_col()
+        .child(super::security::section(telemetry.security))
         .child(pack_section(telemetry, readings))
         .child(capacity_section(readings, pack))
         .child(common::flags_section(telemetry))
