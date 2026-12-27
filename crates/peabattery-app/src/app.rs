@@ -5,7 +5,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, SharedString, Task, Window, div, prelude::*, px, rgb,
+    AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, SharedString, Task, Window,
+    div, prelude::*, px, rgb,
 };
 use peabattery_adapters::BlockingDelay;
 use peabattery_chip_bq40z50::Bq40z50Chip;
@@ -29,6 +30,17 @@ enum ChipSource {
     Simulated,
     Board,
 }
+
+/// Ô nhập khoá nào — dùng để chọn đúng field/focus-handle mà không phải viết
+/// trùng lặp hai lần phần xử lý phím.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyField {
+    Unseal,
+    FullAccess,
+}
+
+/// Tối đa 8 ký tự hex = một giá trị 32-bit (`[u16;2]` sau khi tách cao/thấp).
+const MAX_KEY_HEX_LEN: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LogLevel {
@@ -63,6 +75,12 @@ pub struct AppView {
     endpoints: Vec<Endpoint>,
     selected_endpoint: Option<usize>,
     board_cell_count: u8,
+    /// Khoá nhập tay (hex, tối đa 8 ký tự) cho kết nối qua board — chip mô
+    /// phỏng dùng khoá demo có sẵn (nút riêng) nên không cần ô này.
+    unseal_key_input: String,
+    full_access_key_input: String,
+    unseal_key_focus: FocusHandle,
+    full_access_key_focus: FocusHandle,
     link: LinkState,
     access: AccessMode,
     session: Option<SessionHandle>,
@@ -83,7 +101,7 @@ fn security_command_text(command: SecurityCommand) -> &'static str {
 }
 
 impl AppView {
-    pub fn new(_cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let sim = SimControl::default();
         let mut registry = Registry::new();
         let registry_error = peabattery_sim::register_all(&mut registry, &sim).err();
@@ -98,6 +116,10 @@ impl AppView {
             endpoints: Vec::new(),
             selected_endpoint: None,
             board_cell_count: 4,
+            unseal_key_input: String::new(),
+            full_access_key_input: String::new(),
+            unseal_key_focus: cx.focus_handle(),
+            full_access_key_focus: cx.focus_handle(),
             link: LinkState::Disconnected,
             access: AccessMode::default(),
             session: None,
@@ -300,6 +322,78 @@ impl AppView {
             handle.send_security_command(command);
         }
         cx.notify();
+    }
+
+    fn key_input(&self, field: KeyField) -> &str {
+        match field {
+            KeyField::Unseal => &self.unseal_key_input,
+            KeyField::FullAccess => &self.full_access_key_input,
+        }
+    }
+
+    fn key_input_mut(&mut self, field: KeyField) -> &mut String {
+        match field {
+            KeyField::Unseal => &mut self.unseal_key_input,
+            KeyField::FullAccess => &mut self.full_access_key_input,
+        }
+    }
+
+    fn key_focus_handle(&self, field: KeyField) -> &FocusHandle {
+        match field {
+            KeyField::Unseal => &self.unseal_key_focus,
+            KeyField::FullAccess => &self.full_access_key_focus,
+        }
+    }
+
+    /// Gõ trong ô khoá: chỉ nhận chữ số hex, Backspace, Enter (gửi luôn), Esc
+    /// (xoá). Bỏ qua tổ hợp có Ctrl/Alt/Cmd để không chặn phím tắt hệ thống.
+    fn handle_key_input(&mut self, field: KeyField, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "backspace" => {
+                self.key_input_mut(field).pop();
+            }
+            "escape" => self.key_input_mut(field).clear(),
+            "enter" => {
+                self.submit_key_field(field, cx);
+                return;
+            }
+            key => {
+                let typed = event.keystroke.key_char.as_deref().unwrap_or(key);
+                if typed.chars().count() != 1 {
+                    return;
+                }
+                let Some(ch) = typed.chars().next() else {
+                    return;
+                };
+                if ch.is_ascii_hexdigit() {
+                    let input = self.key_input_mut(field);
+                    if input.len() < MAX_KEY_HEX_LEN {
+                        input.push(ch.to_ascii_uppercase());
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Parse ô khoá (hex, tới 8 ký tự = 32-bit) rồi gửi; báo lỗi vào nhật ký
+    /// nếu trống hoặc không phải số hex thay vì âm thầm bỏ qua.
+    fn submit_key_field(&mut self, field: KeyField, cx: &mut Context<Self>) {
+        let text = self.key_input(field).to_owned();
+        match u32::from_str_radix(&text, 16) {
+            Ok(value) if !text.is_empty() => {
+                let key = [(value & 0xFFFF) as u16, (value >> 16) as u16];
+                self.send_security(SecurityCommand::SendAccessKey(key), cx);
+            }
+            _ => self.push_log(
+                LogLevel::Warn,
+                "Khoá không hợp lệ — nhập số hex (ví dụ 12345678), tối đa 8 ký tự.",
+            ),
+        }
     }
 
     // ------------------------------------------------------------ sự kiện
@@ -523,7 +617,7 @@ impl AppView {
         }
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .w(px(220.))
             .h_full()
@@ -557,7 +651,7 @@ impl AppView {
                         panel.child(self.board_panel(cx))
                     })
                     .when(self.supports_security(), |panel| {
-                        panel.child(self.security_panel(cx))
+                        panel.child(self.security_panel(window, cx))
                     }),
             )
     }
@@ -733,33 +827,12 @@ impl AppView {
             )
     }
 
-    fn security_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn security_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let connected = matches!(self.link, LinkState::Connected(_));
         let in_control = self.access == AccessMode::Control;
         let security = self.latest.as_ref().and_then(|t| t.security);
         let can_use_demo_keys = connected && in_control && self.source == ChipSource::Simulated;
         let can_seal = connected && in_control;
-
-        let action = |label: &'static str, enabled: bool, on_click: SecurityCommand| {
-            let mut button = div()
-                .id(label)
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .text_xs()
-                .border_1()
-                .border_color(rgb(theme::STRIP));
-            if enabled {
-                button = button
-                    .text_color(rgb(theme::INK))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::PANEL)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.send_security(on_click, cx)));
-            } else {
-                button = button.text_color(rgb(theme::INK_FAINT)).opacity(0.6);
-            }
-            button.child(label)
-        };
 
         div()
             .flex()
@@ -789,29 +862,158 @@ impl AppView {
                         .child("Bật \"Điều khiển\" ở thanh trên để gửi lệnh."),
                 )
             })
-            .child(action(
-                "Khoá Unseal (demo)",
-                can_use_demo_keys,
-                SecurityCommand::SendAccessKey(DEMO_UNSEAL_KEY),
-            ))
-            .child(action(
-                "Khoá Full Access (demo)",
-                can_use_demo_keys,
-                SecurityCommand::SendAccessKey(DEMO_FULL_ACCESS_KEY),
-            ))
-            .when(self.source == ChipSource::Board, |panel| {
-                panel.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::INK_FAINT))
-                        .child("Chưa có ô nhập khoá thật cho board — xem ROADMAP."),
-                )
+            .when(self.source == ChipSource::Simulated, |panel| {
+                panel
+                    .child(Self::security_action(
+                        cx,
+                        "Khoá Unseal (demo)",
+                        can_use_demo_keys,
+                        SecurityCommand::SendAccessKey(DEMO_UNSEAL_KEY),
+                    ))
+                    .child(Self::security_action(
+                        cx,
+                        "Khoá Full Access (demo)",
+                        can_use_demo_keys,
+                        SecurityCommand::SendAccessKey(DEMO_FULL_ACCESS_KEY),
+                    ))
             })
-            .child(action(
+            .when(self.source == ChipSource::Board, |panel| {
+                panel
+                    .child(self.key_input_row(
+                        window,
+                        cx,
+                        KeyField::Unseal,
+                        "Khoá Unseal",
+                        connected && in_control,
+                    ))
+                    .child(self.key_input_row(
+                        window,
+                        cx,
+                        KeyField::FullAccess,
+                        "Khoá Full Access",
+                        connected && in_control,
+                    ))
+            })
+            .child(Self::security_action(
+                cx,
                 "Niêm phong lại (Seal)",
                 can_seal,
                 SecurityCommand::Seal,
             ))
+    }
+
+    /// Nút một lệnh bảo mật; tách thành hàm nhận `cx` làm tham số (thay vì
+    /// closure bắt `cx`) để gọi được nhiều lần trong cùng một chuỗi `.child`
+    /// mà không bị mượn `cx` chồng lấn.
+    fn security_action(
+        cx: &mut Context<Self>,
+        label: &'static str,
+        enabled: bool,
+        command: SecurityCommand,
+    ) -> impl IntoElement {
+        let mut button = div()
+            .id(label)
+            .px_2()
+            .py_1()
+            .rounded(px(4.))
+            .text_xs()
+            .border_1()
+            .border_color(rgb(theme::STRIP));
+        if enabled {
+            button = button
+                .text_color(rgb(theme::INK))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::PANEL)))
+                .on_click(cx.listener(move |this, _, _, cx| this.send_security(command, cx)));
+        } else {
+            button = button.text_color(rgb(theme::INK_FAINT)).opacity(0.6);
+        }
+        button.child(label)
+    }
+
+    /// Một hàng "nhãn + ô nhập hex + nút Gửi" cho khoá Unseal/Full Access
+    /// thật. `enabled` tắt cả ô nhập lẫn nút khi chưa kết nối hoặc chưa ở chế
+    /// độ Điều khiển, để tránh gõ nhầm tưởng đã gửi được.
+    fn key_input_row(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        field: KeyField,
+        label: &'static str,
+        enabled: bool,
+    ) -> impl IntoElement {
+        let handle = self.key_focus_handle(field).clone();
+        let text = self.key_input(field);
+        let focused = enabled && handle.is_focused(window);
+
+        let mut box_ = div()
+            .id((
+                "key-input",
+                if field == KeyField::Unseal {
+                    0_usize
+                } else {
+                    1
+                },
+            ))
+            .track_focus(&handle)
+            .flex_1()
+            .min_w_0()
+            .px_2()
+            .py_1()
+            .rounded(px(4.))
+            .text_xs()
+            .border_1()
+            .border_color(rgb(if focused { theme::PEA } else { theme::STRIP }));
+        if enabled {
+            box_ = box_
+                .cursor_text()
+                .on_key_down(
+                    cx.listener(move |this, event, _, cx| this.handle_key_input(field, event, cx)),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.key_focus_handle(field).clone().focus(window, cx);
+                    cx.notify();
+                }));
+        } else {
+            box_ = box_.opacity(0.5);
+        }
+        let box_ = if text.is_empty() {
+            box_.text_color(rgb(theme::INK_FAINT)).child("vd. 12345678")
+        } else {
+            box_.text_color(rgb(theme::INK)).child(text.to_owned())
+        };
+
+        let send = div()
+            .id((
+                "key-send",
+                if field == KeyField::Unseal {
+                    0_usize
+                } else {
+                    1
+                },
+            ))
+            .px_2()
+            .py_1()
+            .rounded(px(4.))
+            .text_xs()
+            .border_1()
+            .border_color(rgb(theme::STRIP));
+        let send = if enabled {
+            send.text_color(rgb(theme::INK))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::PANEL)))
+                .on_click(cx.listener(move |this, _, _, cx| this.submit_key_field(field, cx)))
+        } else {
+            send.text_color(rgb(theme::INK_FAINT)).opacity(0.6)
+        }
+        .child("Gửi");
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_xs().text_color(rgb(theme::INK_DIM)).child(label))
+            .child(div().flex().items_center().gap_2().child(box_).child(send))
     }
 
     /// Ghi chú về chất lượng dữ liệu, kèm nút xử lý nếu có.
@@ -907,7 +1109,7 @@ impl AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
@@ -922,7 +1124,7 @@ impl Render for AppView {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(self.sidebar(cx))
+                    .child(self.sidebar(window, cx))
                     .child(self.content(cx)),
             )
     }

@@ -3,19 +3,20 @@
 | # | Bước | Trạng thái | Xong khi |
 |---|---|---|---|
 | 1 | Nền móng: core, session, mô phỏng, UI | ✅ | — |
-| 1b | Kiến trúc đa chip / đa lớp / đa board | ✅ | UI có trang bộ sạc và trang đồng hồ pin; backend tách khỏi chip |
-| 1c | Lớp chung trên trait chuẩn: đồng hồ SBS, điều khiển sạc có cổng kiểm soát | ✅ | `bq40z50-rx` và `bq25773` chạy được trên thiết bị mô phỏng |
-| 2 | Cầu nối: giao thức, backend nối tiếp, firmware ESP32-C3 | 🟡 phía PC xong | `bridge_probe` đọc được ID BQ25773 **trên phần cứng thật** |
-| 3 | Adapter `peabattery-chip-bq25773` (telemetry riêng + `StandardDriver` cho điều khiển); chọn cổng và quét I²C trên UI | | Trang bộ sạc hiển thị đúng số đo từ mạch thật ở cả hai chế độ quan sát/duy trì |
-| 4 | Thanh ghi và Cài đặt (chỉ đọc), bản đồ thanh ghi sinh từ manifest (`device.ddsl`), biểu đồ, xuất CSV | | Xem được mọi thanh ghi theo tên trường |
-| 5 | Chế độ Điều khiển trên UI: nhập giới hạn pack, xác nhận, nhật ký; ghi tham số ngoài trait | | Đổi dòng/áp sạc có giới hạn, đọc lại kiểm tra, có nhật ký |
-| 6 | Bộ sạc thứ hai (ví dụ BQ25723) | | Chạy mà không sửa `peabattery-app` |
-| 7 | Board thứ hai: firmware Arduino Uno, backend CP2112 | | Cùng một chip chạy trên ba loại board |
-| 8 | Đồng hồ pin BQ40Z50: thêm điện áp cell, data flash trên nền `SmartBatteryChip` | | Trang pin chạy với pack thật |
-| 9 | Hoàn thiện: cài đặt, vi/en, font, đóng gói, CI | | Bản cài trên Windows/macOS/Linux |
+| 1b | Kiến trúc đa chip / đa board (giai đoạn còn hướng tới bộ sạc) | ✅ | — |
+| 2 | Cầu nối: giao thức, backend nối tiếp, firmware ESP32-C3 (phía PC) | ✅ | `bridge_probe` bắt tay + quét I²C qua board giả độc lập |
+| 2b | Đổi trọng tâm sang BQ40Z50: bỏ nhánh sạc, thêm bề mặt bảo mật (`SecurityControl`, `AccessMode::Control`) | ✅ | — |
+| 3 | **Đọc dữ liệu pin + unseal/unlock BQ40Z50** | ✅ phần lõi | `peabattery-chip-bq40z50` đọc đúng số đo + cell + cờ, và chạy đúng luồng Sealed→Unsealed→FullAccess→Seal — cả hai trên thiết bị mô phỏng mức thanh ghi và qua cầu nối mô phỏng; UI có nguồn "Qua board" (chọn cổng, số cell) |
+| 3b | Ô nhập khoá Unseal/Full Access thật trên UI khi nguồn là "Qua board" (chip mô phỏng vẫn dùng nút khoá demo cho nhanh) | ✅ mã, **chưa thử bằng mắt** | Gõ được khoá hex (tối đa 8 ký tự), Enter hoặc nút Gửi để gửi |
+| 3c | Thử trên phần cứng thật: nạp firmware ESP32-C3, xác nhận mức điện áp I²C của BQ40Z50 (xem giả định A2 trong ARCHITECTURE), đọc một pack thật | | `bridge_probe` đọc đúng điện áp một pack BQ40Z50 thật |
+| 4 | Thanh ghi và Data Flash (chỉ đọc): bảng có tìm kiếm, xuất CSV/JSON, biểu đồ theo thời gian | | Duyệt được data flash theo tên trường |
+| 5 | Ghi cấu hình an toàn (nếu cần): sao lưu → diff → ghi → đọc lại → khôi phục cho `write_dataflash` (ghi theo khối ≤ 32 byte, không nguyên tử) | | Lỗi giữa chừng mô phỏng luôn khôi phục được |
+| 6 | Đồng hồ pin thứ hai (TI dòng SBS khác) để chứng minh kiến trúc mở | | Chạy mà không sửa `peabattery-app` |
+| 7 | Board thứ hai: firmware Arduino Uno, backend CP2112 | | Cùng một chip chạy trên hai loại board |
+| 8 | Hoàn thiện: cài đặt, vi/en, font, đóng gói, CI | | Bản cài trên Windows/macOS/Linux |
 
-## Cần xác nhận trước Bước 3
+## Cần xác nhận trước Bước 3c
 
-- Giá trị điện trở cảm biến dòng sạc và dòng vào trên mạch của bạn.
-- Trên bus I²C của mạch còn chủ nào khác (EC) không, hay công cụ là chủ duy nhất.
-- Số cell và điện áp/dòng sạc tối đa của pack (để đặt giới hạn an toàn).
+- Khoá Unseal/Full Access thật của pack đang có (không phải khoá demo trong mã).
+- Mức điện áp I²C của BQ40Z50 trên mạch — để biết có cần mạch dịch mức khi dùng Arduino Uno (5 V) không.
+- Trên bus I²C của mạch còn chủ nào khác không.

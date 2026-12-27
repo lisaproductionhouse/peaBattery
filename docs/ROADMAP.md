@@ -7,7 +7,7 @@
 | 2 | Cầu nối: giao thức, backend nối tiếp, firmware ESP32-C3 (phía PC) | ✅ | `bridge_probe` bắt tay + quét I²C qua board giả độc lập |
 | 2b | Đổi trọng tâm sang BQ40Z50: bỏ nhánh sạc, thêm bề mặt bảo mật (`SecurityControl`, `AccessMode::Control`) | ✅ | — |
 | 3 | **Đọc dữ liệu pin + unseal/unlock BQ40Z50** | ✅ phần lõi | `peabattery-chip-bq40z50` đọc đúng số đo + cell + cờ, và chạy đúng luồng Sealed→Unsealed→FullAccess→Seal — cả hai trên thiết bị mô phỏng mức thanh ghi và qua cầu nối mô phỏng; UI có nguồn "Qua board" (chọn cổng, số cell) |
-| 3b | Ô nhập khoá Unseal/Full Access thật trên UI (hiện chỉ có khoá demo cho chip mô phỏng) | | Gõ được khoá hex, gửi qua board thật |
+| 3b | Ô nhập khoá Unseal/Full Access thật trên UI khi nguồn là "Qua board" (chip mô phỏng vẫn dùng nút khoá demo cho nhanh) | ✅ mã, **chưa thử bằng mắt** | Gõ được khoá hex (tối đa 8 ký tự), Enter hoặc nút Gửi để gửi |
 | 3c | Thử trên phần cứng thật: nạp firmware ESP32-C3, xác nhận mức điện áp I²C của BQ40Z50 (xem giả định A2 trong ARCHITECTURE), đọc một pack thật | | `bridge_probe` đọc đúng điện áp một pack BQ40Z50 thật |
 | 4 | Thanh ghi và Data Flash (chỉ đọc): bảng có tìm kiếm, xuất CSV/JSON, biểu đồ theo thời gian | | Duyệt được data flash theo tên trường |
 | 5 | Ghi cấu hình an toàn (nếu cần): sao lưu → diff → ghi → đọc lại → khôi phục cho `write_dataflash` (ghi theo khối ≤ 32 byte, không nguyên tử) | | Lỗi giữa chừng mô phỏng luôn khôi phục được |
