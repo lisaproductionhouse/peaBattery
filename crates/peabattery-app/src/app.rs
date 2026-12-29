@@ -15,7 +15,8 @@ use peabattery_core::{
     DeviceError, DisconnectReason, Endpoint, OpenRequest, Registry, SecurityCommand, SessionConfig,
     SessionEvent, SessionHandle, Telemetry, session,
 };
-use peabattery_link::SerialBridgeBackend;
+use peabattery_cp2112::{CP2112_BACKEND_ID, Cp2112Backend};
+use peabattery_link::{SERIAL_BACKEND_ID, SerialBridgeBackend};
 use peabattery_sim::{DEMO_FULL_ACCESS_KEY, DEMO_UNSEAL_KEY, GaugeScenario, SimControl};
 
 use crate::{pages, theme, ui};
@@ -28,7 +29,22 @@ const MAX_CELLS: u8 = 4;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChipSource {
     Simulated,
-    Board,
+    /// Board lập trình được, chạy firmware peaBattery, qua cổng nối tiếp
+    /// (`peabattery_link::SerialBridgeBackend` — ESP32, Arduino Uno...).
+    Serial,
+    /// Cầu nối cố định CP2112 (Silicon Labs), giao thức HID riêng của hãng.
+    Cp2112,
+}
+
+impl ChipSource {
+    /// `None` cho `Simulated` (không qua `Backend` nào).
+    fn backend_id(self) -> Option<&'static str> {
+        match self {
+            Self::Simulated => None,
+            Self::Serial => Some(SERIAL_BACKEND_ID),
+            Self::Cp2112 => Some(CP2112_BACKEND_ID),
+        }
+    }
 }
 
 /// Ô nhập khoá nào — dùng để chọn đúng field/focus-handle mà không phải viết
@@ -108,6 +124,7 @@ impl AppView {
 
         let mut backends = BackendRegistry::new();
         backends.register(SerialBridgeBackend).ok();
+        backends.register(Cp2112Backend).ok();
 
         let mut view = Self {
             registry,
@@ -156,12 +173,22 @@ impl AppView {
             (LinkState::Connected(connection), _) => {
                 connection.chip.supports(Capability::SecurityModes)
             }
-            (_, ChipSource::Board) => true, // Bq40z50Chip luôn có bề mặt này
+            // Bq40z50Chip luôn có bề mặt này, dùng chung cho cả hai nguồn phần cứng.
+            (_, ChipSource::Serial | ChipSource::Cp2112) => true,
             (_, ChipSource::Simulated) => self
                 .registry
                 .find(peabattery_sim::GAUGE_ID)
                 .is_some_and(|spec| spec.descriptor.supports(Capability::SecurityModes)),
         }
+    }
+
+    /// Endpoint thuộc backend đang chọn (lọc khỏi danh sách gộp của mọi backend).
+    fn visible_endpoints(&self) -> impl Iterator<Item = (usize, &Endpoint)> {
+        let backend_id = self.source.backend_id();
+        self.endpoints
+            .iter()
+            .enumerate()
+            .filter(move |(_, endpoint)| Some(endpoint.backend) == backend_id)
     }
 
     // ------------------------------------------------------------ hành động
@@ -170,7 +197,7 @@ impl AppView {
         if matches!(self.link, LinkState::Disconnected) && self.source != source {
             self.source = source;
             self.latest = None;
-            if source == ChipSource::Board {
+            if source.backend_id().is_some() {
                 self.refresh_endpoints();
             }
             cx.notify();
@@ -185,11 +212,18 @@ impl AppView {
                 format!("Backend `{backend}` không liệt kê được: {error}"),
             );
         }
-        if endpoints.is_empty() {
-            self.push_log(LogLevel::Info, "Không thấy cổng nối tiếp nào.");
-        }
-        self.selected_endpoint = if endpoints.is_empty() { None } else { Some(0) };
         self.endpoints = endpoints;
+        let backend_id = self.source.backend_id();
+        self.selected_endpoint = self
+            .endpoints
+            .iter()
+            .position(|endpoint| Some(endpoint.backend) == backend_id);
+        if self.selected_endpoint.is_none() {
+            self.push_log(
+                LogLevel::Info,
+                "Không thấy thiết bị nào cho nguồn đang chọn.",
+            );
+        }
     }
 
     fn select_endpoint(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -236,10 +270,10 @@ impl AppView {
                 };
                 spec.factory(OpenRequest::default())
             }
-            ChipSource::Board => {
+            ChipSource::Serial | ChipSource::Cp2112 => {
                 let Some(endpoint) = self.selected_endpoint.and_then(|i| self.endpoints.get(i))
                 else {
-                    self.push_log(LogLevel::Error, "Chưa chọn cổng nào.");
+                    self.push_log(LogLevel::Error, "Chưa chọn thiết bị nào.");
                     return;
                 };
                 let backends = self.backends.clone();
@@ -529,9 +563,14 @@ impl AppView {
                 ChipSource::Simulated,
             ))
             .child(segment(
-                "Qua board",
-                self.source == ChipSource::Board,
-                ChipSource::Board,
+                "Serial",
+                self.source == ChipSource::Serial,
+                ChipSource::Serial,
+            ))
+            .child(segment(
+                "CP2112",
+                self.source == ChipSource::Cp2112,
+                ChipSource::Cp2112,
             ))
     }
 
@@ -647,7 +686,7 @@ impl AppView {
                     .when(self.source == ChipSource::Simulated, |panel| {
                         panel.child(self.scenario_panel(cx))
                     })
-                    .when(self.source == ChipSource::Board, |panel| {
+                    .when(self.source.backend_id().is_some(), |panel| {
                         panel.child(self.board_panel(cx))
                     })
                     .when(self.supports_security(), |panel| {
@@ -725,15 +764,25 @@ impl AppView {
 
     fn board_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let can_edit = matches!(self.link, LinkState::Disconnected);
+        let (title, empty_text, refresh_text) = match self.source {
+            ChipSource::Serial => (
+                "Cổng nối tiếp",
+                "Không thấy cổng nào.",
+                "Làm mới danh sách cổng",
+            ),
+            ChipSource::Cp2112 => (
+                "Thiết bị CP2112",
+                "Không thấy thiết bị CP2112 nào.",
+                "Làm mới danh sách thiết bị",
+            ),
+            ChipSource::Simulated => ("", "", ""),
+        };
+        let visible: Vec<(usize, &Endpoint)> = self.visible_endpoints().collect();
         let mut ports = div().flex().flex_col().gap_1();
-        if self.endpoints.is_empty() {
-            ports = ports.child(
-                div()
-                    .text_color(rgb(theme::INK_FAINT))
-                    .child("Không thấy cổng nào."),
-            );
+        if visible.is_empty() {
+            ports = ports.child(div().text_color(rgb(theme::INK_FAINT)).child(empty_text));
         }
-        for (index, endpoint) in self.endpoints.iter().enumerate() {
+        for (index, endpoint) in visible {
             let selected = self.selected_endpoint == Some(index);
             ports = ports.child(
                 div()
@@ -773,7 +822,7 @@ impl AppView {
                         cx.notify();
                     }))
             })
-            .child("Làm mới danh sách cổng");
+            .child(refresh_text);
 
         let stepper = |label: &'static str, delta: i8| {
             div()
@@ -804,7 +853,7 @@ impl AppView {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::INK_DIM))
-                    .child("Cổng nối tiếp"),
+                    .child(title),
             )
             .child(ports)
             .child(refresh)
@@ -877,7 +926,7 @@ impl AppView {
                         SecurityCommand::SendAccessKey(DEMO_FULL_ACCESS_KEY),
                     ))
             })
-            .when(self.source == ChipSource::Board, |panel| {
+            .when(self.source != ChipSource::Simulated, |panel| {
                 panel
                     .child(self.key_input_row(
                         window,

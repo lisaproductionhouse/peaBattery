@@ -73,23 +73,58 @@ mới gọi `SmartBatteryChip::new` + đăng ký `ChipSpec` — không cần đ�
 - `Backend`: `enumerate()` → `Endpoint`, `open()` → `BusHandle` + thông tin board; đăng ký vào `BackendRegistry`.
 - Quét I²C bằng đọc 1 byte nên chạy được trên mọi board, không cần lệnh riêng trong giao thức.
 
-Hai họ board: **lập trình được** (ESP32, Uno, RP2040...) chạy firmware nói chung một giao thức
-([BRIDGE_PROTOCOL](BRIDGE_PROTOCOL.md)) → một backend (`peabattery-link::SerialBridgeBackend`, đã viết); **cầu
-cố định** (CP2112...) có giao thức riêng (USB HID, không phải cổng nối tiếp) → mỗi loại một crate backend
-**chưa viết** — `BackendRegistry` đã đủ chỗ cắm, chỉ cần thêm một crate cài `Backend`.
+Hai họ board:
+
+- **Lập trình được** (ESP32, Uno, RP2040...) chạy firmware nói chung một giao thức
+  ([BRIDGE_PROTOCOL](BRIDGE_PROTOCOL.md)) → một backend, `peabattery-link::SerialBridgeBackend`.
+- **Cầu cố định** (CP2112...) có giao thức riêng cố định trong hãng, không chạy firmware của peaBattery →
+  mỗi loại một crate backend riêng, nói thẳng giao thức của hãng đó. `peabattery-cp2112::Cp2112Backend` là ví
+  dụ đầu tiên: nói chuyện trực tiếp với CP2112 qua report HID theo *AN495: CP2112 Interface Specification*
+  (Silicon Labs) qua `hidapi`, không qua `peabattery-proto`/firmware nào cả.
 
 Vì hai trục độc lập: đổi trọng tâm từ chip này sang chip khác (như lần pivot sang BQ40Z50) không phải sửa gì
 ở `peabattery-proto`, `peabattery-link`, hay firmware ESP32-C3 — chỉ ví dụ `bridge_probe` đổi địa chỉ/lệnh dò.
+Tương tự, thêm hẳn một *họ* board mới (CP2112) cũng không phải sửa gì ở trục chip (`peabattery-chip-bq40z50`
+dùng `BusHandle` của CP2112 y hệt như của cầu nối tiếp, không biết có gì khác).
 
-## 5. UI đọc được chip theo hai cách
+### CP2112 — những điểm cần đúng
 
-`peabattery-app` có công tắc "Mô phỏng | Qua board". Mô phỏng dùng `peabattery-sim::SimGauge` (có kịch bản
-SOC/nhiệt độ và bảo mật, không cần phần cứng). Qua board: liệt kê cổng nối tiếp (`BackendRegistry::enumerate`),
-mở (`Backend::open`, chạy trong luồng session vì có thể chặn vài giây), rồi dựng `Bq40z50Chip` trên `BusHandle`
-trả về. Số cell nhập tay (1–4) vì SBS không tự báo số cell.
+CP2112 chỉ hiểu đúng ba dạng giao dịch I²C — ghi, đọc, hoặc ghi-rồi-đọc với repeated start — khớp vừa vặn với
+ba dạng `embedded-hal` tạo ra cho `write`/`read`/`write_read`; dạng khác bị từ chối. Ba giới hạn cố định của
+chip (ghi ≤ 61 byte, phần ghi trước khi đọc ≤ 16 byte, đọc ≤ 512 byte) khai qua `TransportCaps` như mọi
+backend khác. Repeated start chỉ có từ bản cứng > 1 — `Cp2112Backend::open` đọc báo cáo "Get Version
+Information" để biết, không giả định.
 
-Khoá Unseal/Full Access khi dùng board thật: **chưa có ô nhập khoá** (chỉ có khoá demo cho chip mô phỏng) —
-xem ROADMAP. Nút "Niêm phong lại" thì dùng được với cả hai nguồn vì không cần khoá.
+Mỗi giao dịch gồm: gửi report yêu cầu → hỏi dồn dập trạng thái (`Transfer Status Request`, tối đa 10 lần, mỗi
+lần chờ 50 ms) cho tới khi *Complete* → nếu có phần đọc, xin dần dữ liệu (`Data Read Force Send`, tối đa 61
+byte/lần) tới khi đủ. Theo cả driver nhân Linux lẫn driver FreeBSD (hai bên viết độc lập, cùng kết luận),
+CP2112 gộp chung "không thiết bị nào ACK" và "bus bị giữ thấp (timeout)" vào **cùng một mã trạng thái** — phần
+cứng không phân biệt được hai trường hợp này. Vì vậy quét địa chỉ I²C (`BusHandle::scan`) phải coi
+`BusError::Timeout` giống hệt `BusError::Nack` (không có thiết bị, bỏ qua, quét tiếp) chứ không chỉ riêng
+`Nack` — đây là chỗ mình sửa lại `scan()` ở core khi thêm CP2112, và nó cũng làm việc quét với cầu nối tiếp
+bền hơn (một địa chỉ phản hồi chậm bất thường không còn làm dừng cả lần quét).
+
+Bố cục byte của từng report đối chiếu chéo hai nguồn độc lập — driver `hid-cp2112.c` của nhân Linux và chính
+tài liệu *AN495* của Silicon Labs — và có test thuần (`peabattery-cp2112::protocol`, không cần phần cứng) giữ
+đúng bố cục đó. Phần còn lại (`bus.rs`, `backend.rs`, gọi `hidapi` thật) mới biên dịch được, **chưa chạy với
+CP2112 thật**.
+
+**Lưu ý khi chạy trên Linux:** mặc định `/dev/hidrawN` chỉ `root` đọc/ghi được, nên lần đầu cắm CP2112 vào máy
+Linux rất có thể gặp "permission denied" dù mã không có lỗi gì — cần một rule udev (xem README) chứ không phải
+sửa gì trong peaBattery.
+
+## 5. UI đọc được chip theo ba cách
+
+`peabattery-app` có công tắc "Mô phỏng | Serial | CP2112". Mô phỏng dùng `peabattery-sim::SimGauge` (có kịch
+bản SOC/nhiệt độ và bảo mật, không cần phần cứng). Serial/CP2112 dùng chung một đường: liệt kê thiết bị của
+đúng backend đang chọn (`BackendRegistry::enumerate`, lọc theo `Endpoint.backend`), mở (`Backend::open`, chạy
+trong luồng session vì có thể chặn vài giây), rồi dựng `Bq40z50Chip` trên `BusHandle` trả về — `connect()`
+không cần biết đang nói qua cổng nối tiếp hay CP2112, `BackendRegistry::open` tự định tuyến theo
+`Endpoint.backend`. Số cell nhập tay (1–4) vì SBS không tự báo số cell.
+
+Khoá Unseal/Full Access khi dùng phần cứng thật (Serial hoặc CP2112): gõ hex vào ô nhập riêng (tối đa 8 ký tự
+= 32-bit, tách thành `[u16;2]` khi gửi) — chip mô phỏng thì vẫn có hai nút khoá demo cho nhanh, vì khoá đó biết
+trước. Nút "Niêm phong lại" dùng được với mọi nguồn vì không cần khoá.
 
 ## 6. Mô phỏng và kiểm thử
 

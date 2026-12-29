@@ -1,0 +1,18 @@
+[package]
+name = "peabattery-cp2112"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Backend CP2112 (Silicon Labs USB HID-to-SMBus) cho peaBattery — giao thức riêng của chip, không qua firmware peaBattery"
+
+[dependencies]
+peabattery-core.workspace = true
+embedded-hal.workspace = true
+# Mặc định của crate (vendor C hidapi qua hidraw trên Linux, qua IOHIDManager
+# trên macOS, qua hid.dll trên Windows) là đủ — không cần chọn feature riêng.
+hidapi = "2"
+thiserror.workspace = true
+
+[lints]
+workspace = true

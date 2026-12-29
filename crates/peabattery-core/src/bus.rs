@@ -155,13 +155,19 @@ impl BusHandle {
 
     /// Dò các địa chỉ 7-bit `0x08..=0x77` bằng cách đọc 1 byte (cách mọi board
     /// làm được, kể cả CP2112 không hỗ trợ truyền 0 byte). Trả các địa chỉ có ACK.
+    ///
+    /// Coi cả `Nack` lẫn `Timeout` là "không có gì ở đó" rồi quét tiếp, không
+    /// dừng lại: một số cầu nối (CP2112, theo cả driver Linux lẫn FreeBSD) gộp
+    /// chung "không ai ACK" và "bus timeout" vào cùng một mã, không phân biệt
+    /// được hai trường hợp — và dù backend nào đi nữa, một địa chỉ phản hồi
+    /// chậm/lỗi bất thường không nên làm hỏng cả lần quét các địa chỉ còn lại.
     pub fn scan(&self) -> Result<Vec<u8>, BusError> {
         let mut found = Vec::new();
         for address in 0x08..=0x77 {
             let mut byte = [0_u8];
             match self.run(address, &mut [Operation::Read(&mut byte)]) {
                 Ok(()) => found.push(address),
-                Err(BusError::Nack) => {}
+                Err(BusError::Nack | BusError::Timeout) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -223,6 +229,9 @@ mod tests {
             if address == 0x10 {
                 return Err(BusError::Nack);
             }
+            if address == 0x11 {
+                return Err(BusError::Timeout);
+            }
             let mut written = Vec::new();
             for op in ops {
                 match op {
@@ -277,7 +286,19 @@ mod tests {
         let found = BusHandle::new(Recorder::default()).scan().unwrap();
         assert!(!found.contains(&0x10));
         assert!(found.contains(&0x6B));
-        assert_eq!(found.len(), 0x77 - 0x08); // tất cả trừ 0x10
+        assert_eq!(found.len(), 0x77 - 0x08 - 1); // tất cả trừ 0x10 và 0x11 (xem test timeout bên dưới)
+    }
+
+    #[test]
+    fn scan_treats_timeout_like_nack_and_keeps_going() {
+        // Một số cầu nối (CP2112) không phân biệt được "không ai ACK" với
+        // "bus timeout" — quét vẫn phải đi hết các địa chỉ còn lại.
+        let found = BusHandle::new(Recorder::default()).scan().unwrap();
+        assert!(!found.contains(&0x11));
+        assert!(
+            found.contains(&0x6B),
+            "addresses after the timed-out one must still be scanned"
+        );
     }
 
     #[test]

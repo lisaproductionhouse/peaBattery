@@ -16,6 +16,7 @@ peabattery-sim.workspace = true
 peabattery-adapters.workspace = true
 peabattery-chip-bq40z50.workspace = true
 peabattery-link.workspace = true
+peabattery-cp2112.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 

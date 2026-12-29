@@ -16,6 +16,7 @@ peabattery-proto = { path = "crates/peabattery-proto" }
 peabattery-link = { path = "crates/peabattery-link" }
 peabattery-adapters = { path = "crates/peabattery-adapters" }
 peabattery-chip-bq40z50 = { path = "crates/peabattery-chip-bq40z50" }
+peabattery-cp2112 = { path = "crates/peabattery-cp2112" }
 thiserror = "2"
 async-channel = "2"
 embedded-hal = "1"
