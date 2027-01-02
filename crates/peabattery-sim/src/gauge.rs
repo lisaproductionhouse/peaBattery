@@ -112,8 +112,8 @@ fn imbalance_target_mv(index: usize, cells: usize) -> f32 {
     }
 }
 
-fn deci(celsius: f32) -> i16 {
-    (celsius * 10.0).round() as i16
+fn centi(celsius: f32) -> i16 {
+    (celsius * 100.0).round() as i16
 }
 
 fn active_flags(soc: f32, temperature_c: f32, direction: Direction) -> Vec<StatusFlag> {
@@ -284,11 +284,11 @@ impl SimGauge {
             temperatures: vec![
                 TemperatureReading {
                     label: "Pack",
-                    deci_celsius: deci(self.temperature_c),
+                    centi_celsius: centi(self.temperature_c),
                 },
                 TemperatureReading {
                     label: "FET",
-                    deci_celsius: deci(self.temperature_c + 2.0 * amps.abs()),
+                    centi_celsius: centi(self.temperature_c + 2.0 * amps.abs()),
                 },
             ],
             flags,

@@ -54,4 +54,6 @@ Rút và cắm lại CP2112 sau khi thêm rule. (macOS và Windows không cần 
 | `crates/peabattery-app` | Giao diện GPUI. |
 | `firmware/esp32c3-bridge` | Firmware ESP32-C3 (ngoài workspace). |
 
-Tài liệu: [kiến trúc](docs/ARCHITECTURE.md) · [giao thức cầu nối](docs/BRIDGE_PROTOCOL.md) · [lộ trình](docs/ROADMAP.md)
+Tài liệu: [kiến trúc](docs/ARCHITECTURE.md) · [giao thức cầu nối](docs/BRIDGE_PROTOCOL.md) ·
+[Wi-Fi phía app](docs/APP_WIFI.md) · [kế hoạch tích hợp Wi-Fi](docs/WIFI_INTEGRATION_PLAN.md) ·
+[lộ trình](docs/ROADMAP.md)

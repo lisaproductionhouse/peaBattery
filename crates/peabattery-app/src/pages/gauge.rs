@@ -162,7 +162,7 @@ fn readouts(telemetry: &Telemetry, readings: &GaugeReadings) -> Div {
     for reading in &telemetry.temperatures {
         rows = rows.child(ui::kv_row(
             format!("Nhiệt độ {}", reading.label),
-            fmt::celsius(reading.deci_celsius),
+            fmt::celsius(reading.centi_celsius),
             "°C",
             common::temperature_color(reading.celsius()),
             None,

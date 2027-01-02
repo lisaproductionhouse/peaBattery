@@ -50,7 +50,7 @@ fn generic_adapter_reads_identity_and_telemetry() {
     assert_eq!(g.relative_soc_pct, Some(62));
     assert_eq!(g.remaining_capacity_mah, Some(2_976));
     assert_eq!((g.time_to_empty_min, g.time_to_full_min), (Some(98), None));
-    assert_eq!(telemetry.temperatures[0].deci_celsius, 251);
+    assert_eq!(telemetry.temperatures[0].centi_celsius, 2_505);
     assert_eq!(
         telemetry.flags.iter().map(|f| f.id).collect::<Vec<_>>(),
         ["DSG"]

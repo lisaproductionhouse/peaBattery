@@ -81,6 +81,9 @@ Hai họ board:
   mỗi loại một crate backend riêng, nói thẳng giao thức của hãng đó. `peabattery-cp2112::Cp2112Backend` là ví
   dụ đầu tiên: nói chuyện trực tiếp với CP2112 qua report HID theo *AN495: CP2112 Interface Specification*
   (Silicon Labs) qua `hidapi`, không qua `peabattery-proto`/firmware nào cả.
+- **Không dây**: firmware ESP32-C3 từ bản 0.3.0 nói chính giao thức này qua TCP (Wi-Fi) thay vì qua cổng nối
+  tiếp — cùng `peabattery-proto`, khác đường truyền. Kế hoạch tích hợp phía app (thêm `TcpLink`/
+  `TcpBridgeBackend`, dò mDNS, tách trạng thái mạch/pin...): [WIFI_INTEGRATION_PLAN.md](WIFI_INTEGRATION_PLAN.md).
 
 Vì hai trục độc lập: đổi trọng tâm từ chip này sang chip khác (như lần pivot sang BQ40Z50) không phải sửa gì
 ở `peabattery-proto`, `peabattery-link`, hay firmware ESP32-C3 — chỉ ví dụ `bridge_probe` đổi địa chỉ/lệnh dò.
@@ -147,6 +150,44 @@ MAC 0x44 — dễ nhầm khi tính tay). Giá trị đúng, tính từ hằng s�
 là `0x0030`. Bài học: đừng suy luận địa chỉ MAC bằng tay — tính bằng công cụ, và test xuyên suốt với driver
 thật mới bắt được loại lỗi "có vẻ hợp lý nhưng sai" này (test ở mức thuần logic, tự mình viết cả hai phía,
 đã không phát hiện ra).
+
+## 7b. Xác nhận trên phần cứng thật, và ba lỗi lộ ra khi đó
+
+CP2112 thật + pack HP HT03XL (chip BQ40Z551, 3 cell) — lần đầu chạy ngoài mô phỏng. Đối chiếu với một công cụ
+đọc BQ40Z50 khác (độc lập) trên cùng một pack, điện áp pack, dòng điện, SOC, dung lượng còn lại/đầy/thiết kế,
+chu kỳ sạc và 3 cell đầu khớp chính xác — xác nhận cả backend CP2112 lẫn adapter đọc đúng trên silicon thật.
+Ba điểm lệch so với công cụ kia:
+
+- **Nhiệt độ lệch 0,05 °C, luôn cùng một chiều.** 0 °C = 273,15 K; viết ở thang 0,1 K (đơn vị SBS) là 2731,5 —
+  một số có đuôi `.5`. Trừ hằng số đó rồi làm tròn về số nguyên ở thang 0,1 °C (cách cũ) luôn lệch cùng một
+  chiều, không bao giờ bù lại — không phải lỗi ngẫu nhiên, mà hệ thống, với MỌI chip SBS dùng quy ước này.
+  `TemperatureReading` đổi sang 0,01 °C (`centi_celsius`): `*10` trước rồi mới trừ hằng số nguyên 27315, không
+  còn gì để làm tròn. So sánh thực tế: cũ hiện `21.5 °C`, công cụ kia (và bản sửa) hiện `21.45 °C`.
+- **Số cell khai lúc mở bị `poll()` bỏ qua hoàn toàn, luôn đọc đúng 4 thanh ghi CellVoltage.** Một lỗi khác
+  với lỗi lọc 0 mV bên dưới — test của chính mình không bắt được vì test duy nhất từng có cũng khai 4 cell,
+  nên không có gì để phân biệt "đọc đúng số đã khai" với "luôn đọc 4". `Bq40z50Chip` giờ giữ riêng một bản
+  `cell_count` để `poll()` dùng, không còn dựa vào độ dài mảng cell trống của lần đọc trước (cách cũ).
+- **Cell chưa gắn đọc về 0 mV bị hiện như một cell thật đang ở 0 V.** Pack 3-cell này có `CellVoltage4 = 0` ở
+  cả hai công cụ — hợp lý, slot không gắn; nhưng app khai 4 cell (mặc định của UI) nên từng hiện "chênh lệch
+  cell" giả, báo động màu đỏ. Giờ `cell_voltages_mv` bỏ mọi giá trị đọc về đúng 0 mV, coi là chưa gắn chứ
+  không phải một cell thật.
+- **(phát hiện khi soát lại, không phải từ ảnh chụp màn hình) Cờ DSG có thể trùng.** Cả `BatteryStatus` chuẩn
+  (SmartBattery) lẫn `OperationStatus` mở rộng của BQ40Z50 đều có bit "đang xả" riêng — hai bit khác thanh ghi,
+  không luôn cùng giá trị. Gộp cả hai vào `telemetry.flags` mà không khử trùng sẽ có lúc hiện hai viên "DSG"
+  cùng lúc, mô tả khác nhau. Giữ đúng một (lớp SmartBattery chuẩn), bỏ cái ở `flags::operation_flags`.
+
+Bài học chung với lỗi MAC_SEAL ở mục trên: test mô phỏng tự viết cả hai phía (thiết bị giả lẫn điều mình mong
+đợi) rất dễ lặp lại cùng một sai lầm ở cả hai phía — chỉ so với phần cứng thật, hoặc một công cụ độc lập khác,
+mới bắt được. `OperationStatus`/`SafetyStatus`/`PfStatus` chỉ đọc nên không unit-test trực tiếp được (không có
+hàm dựng tuỳ ý an toàn từ bên ngoài `bq40z50-rx`); test cho các cờ này giờ đi qua
+`Bq40z50Gauge::with_operation_status`/`with_safety_status`/`with_pf_status` (mới thêm) rồi đọc bằng driver
+thật, như mọi test khác trong dự án.
+
+**Chưa xác nhận (cosmetic, không ảnh hưởng số đọc):** tên hiển thị của chip ("BQ40Z50 R5") là tên của driver
+đang biên dịch (chọn bằng Cargo feature — xem §3), không phải đọc từ silicon thật — với pack này, chip thật là
+BQ40Z551 (driver r5 vẫn đọc đúng vì cùng họ thanh ghi). Đọc đúng tên/phiên bản thật (MAC DeviceType/
+FirmwareVersion) chưa làm vì chưa xác nhận chắc bố cục byte phản hồi từ nguồn nào — để dành cho Bước 4 cùng
+lúc với thanh ghi.
 
 ## 8. Giả định cần xác nhận
 

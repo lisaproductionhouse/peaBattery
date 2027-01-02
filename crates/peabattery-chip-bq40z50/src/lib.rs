@@ -70,6 +70,11 @@ where
 {
     descriptor: ChipDescriptor,
     base: SmartBatteryChip<Revision<I2C, D>>,
+    /// Bản riêng của adapter: `SmartBatteryChip` nhận cùng giá trị này nhưng
+    /// chỉ dùng nó cho `PackInfo.cell_count` ở `identify()`, không có hàm đọc
+    /// lại — `poll()` cần biết đọc mấy thanh ghi `CellVoltageN` nên giữ riêng
+    /// một bản ở đây.
+    cell_count: u8,
 }
 
 impl<I2C, D> Bq40z50Chip<I2C, D>
@@ -77,8 +82,10 @@ where
     I2C: I2c + Send + 'static,
     D: DelayNs + Send + 'static,
 {
-    /// `cell_count` (1–4): SBS không tự báo số cell, nên khai báo khi kết nối.
+    /// `cell_count` (1–4, tự kẹp về dải này): SBS không tự báo số cell, nên
+    /// khai báo khi kết nối.
     pub fn new(i2c: I2C, delay: D, cell_count: u8) -> Self {
+        let cell_count = cell_count.clamp(1, 4);
         let descriptor = ChipDescriptor {
             id: "ti.bq40z50",
             vendor: "Texas Instruments",
@@ -92,7 +99,11 @@ where
         };
         let driver = Revision::<I2C, D>::new(i2c, delay);
         let base = SmartBatteryChip::new(descriptor.clone(), driver, cell_count);
-        Self { descriptor, base }
+        Self {
+            descriptor,
+            base,
+            cell_count,
+        }
     }
 
     fn driver(&mut self) -> &mut Revision<I2C, D> {
@@ -143,6 +154,7 @@ where
 
     fn poll(&mut self) -> Result<Telemetry, DeviceError> {
         let mut telemetry = self.base.poll()?;
+        let cell_count = self.cell_count; // đọc trước: `driver()` mượn `self` sau đây
         let driver = self.driver();
 
         let operation =
@@ -158,29 +170,20 @@ where
             .flags
             .extend(flags::permanent_fail_flags(&permanent_fail));
 
-        let cell_count = telemetry_cell_count(&telemetry);
         let mut cells = Vec::with_capacity(usize::from(cell_count));
         for cell in 1..=cell_count {
-            let mv = read_cell_voltage(driver, cell)?;
-            cells.push(mv);
+            cells.push(read_cell_voltage(driver, cell)?);
         }
-        telemetry.readings.cell_voltages_mv = cells;
+        // Cell chưa gắn đọc về 0 (thấy trên một pack 3-cell thật khi khai 4
+        // cell) — bỏ, không coi là một cell thật đang ở 0 V (sẽ làm sai lệch
+        // "cell" lớn nhất/nhỏ nhất và chênh lệch giữa các cell).
+        telemetry.readings.cell_voltages_mv = cells.into_iter().filter(|&mv| mv != 0).collect();
         Ok(telemetry)
     }
 
     fn security_control(&mut self) -> Option<&mut dyn SecurityControl> {
         Some(self)
     }
-}
-
-/// Số cell cấu hình cho adapter này; `identify()` đã điền vào `ChipInfo.pack`
-/// trước đó trong cùng session nên chỉ cần nhìn lại pack đã thấy, nhưng
-/// `poll()` không có sẵn nó — đếm số phần tử SBS trả về từ lần đọc trước đó là
-/// không đáng tin (có thể rỗng ở lần đầu), nên đọc lại số cell đã cấu hình qua
-/// độ dài mảng cell hiện có nếu có, hoặc mặc định 4 (dải lớn nhất của chip).
-fn telemetry_cell_count(telemetry: &Telemetry) -> u8 {
-    let existing = telemetry.readings.cell_voltages_mv.len();
-    if existing == 0 { 4 } else { existing as u8 }
 }
 
 fn read_cell_voltage<I2C, D>(driver: &mut Revision<I2C, D>, cell: u8) -> Result<u16, DeviceError>

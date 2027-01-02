@@ -17,6 +17,114 @@ pub mod kind {
     pub const HELLO_OK: u8 = 0x81;
     pub const TRANSFER_RESULT: u8 = 0x90;
     pub const ERROR: u8 = 0xFF;
+    /// Mở rộng (không bắt buộc) — xem `docs/BRIDGE_PROTOCOL.md`. Board không hỗ
+    /// trợ trả `ERROR` cho cả hai, không coi là lỗi kết nối.
+    pub const INFO: u8 = 0x20;
+    pub const INFO_OK: u8 = 0xA0;
+    pub const MODE: u8 = 0x21;
+    pub const MODE_RESULT: u8 = 0xA1;
+}
+
+/// Giá trị `mode` của `MODE`/`MODE_RESULT` (ESP32-C3, firmware ≥ 0.3.0).
+pub mod mode {
+    /// Chỉ USB, không bật radio Wi-Fi.
+    pub const USB_ONLY: u8 = 0;
+    /// USB và Wi-Fi/TCP cùng lúc.
+    pub const WIFI: u8 = 1;
+}
+
+/// Bit 0 của `flags` trong `MODE_RESULT`: đã cấu hình Wi-Fi (chưa thì không
+/// chọn được [`mode::WIFI`]).
+const FLAG_WIFI_CONFIGURED: u8 = 1;
+
+/// `result` của `MODE_RESULT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ModeResult {
+    /// Không đổi: đây là câu trả lời cho một câu hỏi, hoặc đã đúng `mode` rồi.
+    Unchanged = 0,
+    /// Đã lưu; mạch sẽ khởi động lại. `mode` trong `ModeStatus` là mode **sắp**
+    /// chuyển sang, không phải mode đang chạy.
+    Saved = 1,
+    /// Yêu cầu sai (giá trị `mode` lạ, hoặc body dài hơn 1 byte).
+    Invalid = 2,
+    /// Đổi chế độ chỉ nhận qua USB; yêu cầu này tới qua Wi-Fi/TCP.
+    UsbOnly = 3,
+    /// Chưa cấu hình Wi-Fi nên không chọn được [`mode::WIFI`].
+    WifiNotConfigured = 4,
+    /// Mạch không ghi được flash.
+    FlashWriteFailed = 5,
+}
+
+impl ModeResult {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        [
+            Self::Unchanged,
+            Self::Saved,
+            Self::Invalid,
+            Self::UsbOnly,
+            Self::WifiNotConfigured,
+            Self::FlashWriteFailed,
+        ]
+        .into_iter()
+        .find(|result| *result as u8 == value)
+    }
+}
+
+/// `MODE_RESULT` đã giải mã.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeStatus {
+    pub result: ModeResult,
+    /// Mode đang chạy — trừ khi `result == Saved`, khi đó là mode **sắp** chạy.
+    pub mode: u8,
+    pub wifi_configured: bool,
+}
+
+/// Giải mã body của `MODE_RESULT` (luôn đúng 3 byte: `result, mode, flags`).
+pub fn decode_mode_result(body: &[u8]) -> Option<ModeStatus> {
+    let &[result, mode, flags] = body else {
+        return None;
+    };
+    Some(ModeStatus {
+        result: ModeResult::from_u8(result)?,
+        mode,
+        wifi_configured: flags & FLAG_WIFI_CONFIGURED != 0,
+    })
+}
+
+/// Mã hoá body của `MODE_RESULT`.
+pub fn encode_mode_result(status: ModeStatus, out: &mut [u8; 3]) {
+    out[0] = status.result as u8;
+    out[1] = status.mode;
+    out[2] = u8::from(status.wifi_configured) & FLAG_WIFI_CONFIGURED;
+}
+
+/// Phân tích body của `INFO_OK`: văn bản UTF-8, mỗi dòng một mục
+/// `khoá=giá trị`. Body không phải UTF-8 hợp lệ, hoặc một dòng không có `=`,
+/// cho ra không mục nào / bị bỏ qua dòng đó — không phải lỗi cứng, vì đây chỉ
+/// là thông tin hiển thị thêm.
+pub fn parse_info(body: &[u8]) -> impl Iterator<Item = (&str, &str)> {
+    core::str::from_utf8(body)
+        .unwrap_or("")
+        .lines()
+        .filter_map(|line| line.split_once('='))
+}
+
+/// Mã hoá các mục `(khoá, giá trị)` thành `khoá=giá trị\n` nối tiếp nhau vào
+/// `out`. `None` nếu `out` không đủ chỗ.
+pub fn encode_info<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+    out: &mut [u8],
+) -> Option<usize> {
+    let mut at = 0;
+    for (key, value) in entries {
+        for part in [key, "=", value, "\n"] {
+            let bytes = part.as_bytes();
+            out.get_mut(at..at + bytes.len())?.copy_from_slice(bytes);
+            at += bytes.len();
+        }
+    }
+    Some(at)
 }
 
 /// Mã lỗi trong thông điệp `ERROR`.
@@ -274,5 +382,67 @@ mod tests {
         let mut buffer = [0_u8; 2];
         let mut read = [Operation::Read(&mut buffer)];
         assert!(decode_transfer_result(&[0, 1], &mut read).is_none()); // thiếu byte đọc
+    }
+
+    #[test]
+    fn mode_result_roundtrip() {
+        let status = ModeStatus {
+            result: ModeResult::Saved,
+            mode: mode::WIFI,
+            wifi_configured: true,
+        };
+        let mut body = [0; 3];
+        encode_mode_result(status, &mut body);
+        assert_eq!(body, [ModeResult::Saved as u8, mode::WIFI, 1]);
+        assert_eq!(decode_mode_result(&body), Some(status));
+    }
+
+    #[test]
+    fn mode_result_rejects_unknown_result_or_wrong_length() {
+        assert_eq!(decode_mode_result(&[9, 0, 0]), None, "unknown result byte");
+        assert_eq!(decode_mode_result(&[0, 0]), None, "too short");
+        assert_eq!(decode_mode_result(&[0, 0, 0, 0]), None, "too long");
+    }
+
+    #[test]
+    fn mode_result_flags_keep_only_bit_0() {
+        // Bit khác bit 0 của `flags` phải bị bỏ qua (đặc tả: "bit khác bỏ qua"),
+        // không làm sai `wifi_configured`.
+        let status =
+            decode_mode_result(&[ModeResult::Unchanged as u8, mode::USB_ONLY, 0b1111_1111]);
+        assert_eq!(
+            status,
+            Some(ModeStatus {
+                result: ModeResult::Unchanged,
+                mode: mode::USB_ONLY,
+                wifi_configured: true
+            })
+        );
+    }
+
+    #[test]
+    fn info_roundtrips_key_value_lines() {
+        let entries = [("fw", "0.3.0"), ("mode", "wifi"), ("ssid", "home-ap")];
+        let mut body = [0; 64];
+        let n = encode_info(entries, &mut body).unwrap();
+        assert_eq!(&body[..n], b"fw=0.3.0\nmode=wifi\nssid=home-ap\n");
+        assert!(parse_info(&body[..n]).eq(entries));
+    }
+
+    #[test]
+    fn info_parsing_is_lenient() {
+        // Không có `=`: bỏ dòng đó, không phải lỗi cứng cho cả thông điệp.
+        assert!(
+            parse_info(b"fw=0.3.0\ngarbage\nmode=usb_only\n")
+                .eq([("fw", "0.3.0"), ("mode", "usb_only")])
+        );
+        assert!(parse_info(&[0xFF, 0xFE]).eq(core::iter::empty())); // không phải UTF-8 hợp lệ
+        assert!(parse_info(b"").eq(core::iter::empty()));
+    }
+
+    #[test]
+    fn info_encode_reports_none_when_buffer_too_small() {
+        let mut body = [0; 4];
+        assert!(encode_info([("fw", "0.3.0")], &mut body).is_none());
     }
 }

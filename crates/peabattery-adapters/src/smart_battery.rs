@@ -180,8 +180,11 @@ impl<B: SmartBattery + Send> Chip for SmartBatteryChip<B> {
         let time_to_empty = read!(self.battery, run_time_to_empty);
         let time_to_full = read!(self.battery, average_time_to_full);
         let status = read!(self.battery, battery_status);
-        // 0,1 K → 0,1 °C.
-        let deci_celsius = (f32::from(read!(self.battery, temperature)) - 2731.5).round() as i16;
+        // 0,1 K → 0,01 °C, không làm tròn: *10 trước rồi mới trừ hằng số
+        // nguyên 27315 (273,15 K ở thang 0,01 °C) luôn ra số nguyên đúng tuyệt
+        // đối — khác với trừ 2731,5 (có `.5`) rồi làm tròn ở thang 0,1 °C, vốn
+        // luôn lệch cùng một chiều (xem doc của `TemperatureReading`).
+        let centi_celsius = (i32::from(read!(self.battery, temperature)) * 10 - 27_315) as i16;
         let minutes = |m: u16| (m != u16::MAX).then(|| u32::from(m));
 
         let readings = GaugeReadings {
@@ -215,7 +218,7 @@ impl<B: SmartBattery + Send> Chip for SmartBatteryChip<B> {
             readings,
             temperatures: vec![TemperatureReading {
                 label: "Pack",
-                deci_celsius,
+                centi_celsius,
             }],
             flags: status_flags(status),
             notices,

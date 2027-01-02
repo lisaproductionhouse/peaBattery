@@ -85,6 +85,11 @@ pub struct Bq40z50Gauge {
     words: [u16; 0x40],
     command: u8,
     sec: u8, // 0=Reserved 1=FullAccess 2=Unsealed 3=Sealed — khớp OperationStatus.SEC
+    /// Toàn bộ 32 bit của OperationStatus, trừ SEC (bit 8..10, ghi đè bởi
+    /// `self.sec` lúc đọc — xem `with_operation_status`).
+    operation_status: u32,
+    safety_status: u32,
+    pf_status: u32,
     unseal_key: [u16; 2],
     full_access_key: [u16; 2],
     pending_key_word: Option<u16>,
@@ -115,6 +120,23 @@ impl Bq40z50Gauge {
     pub fn with_keys(mut self, unseal: [u16; 2], full_access: [u16; 2]) -> Self {
         self.unseal_key = unseal;
         self.full_access_key = full_access;
+        self
+    }
+
+    /// Đặt các bit khác của OperationStatus (0x54) ngoài SEC — SEC luôn do
+    /// `self.sec` quyết định lúc đọc, bất kể đặt gì ở đây.
+    pub fn with_operation_status(mut self, bits: u32) -> Self {
+        self.operation_status = bits;
+        self
+    }
+
+    pub fn with_safety_status(mut self, bits: u32) -> Self {
+        self.safety_status = bits;
+        self
+    }
+
+    pub fn with_pf_status(mut self, bits: u32) -> Self {
+        self.pf_status = bits;
         self
     }
 
@@ -165,6 +187,9 @@ impl Default for Bq40z50Gauge {
             words: [0; 0x40],
             command: 0,
             sec: 3, // Sealed khi mới cấp nguồn
+            operation_status: 0,
+            safety_status: 0,
+            pf_status: 0,
             unseal_key: crate::gauge::DEMO_UNSEAL_KEY,
             full_access_key: crate::gauge::DEMO_FULL_ACCESS_KEY,
             pending_key_word: None,
@@ -188,6 +213,15 @@ impl Default for Bq40z50Gauge {
         battery.write_word(0x3F, 3_712); // CellVoltage1, mV
         battery
     }
+}
+
+/// Ghi `value` (little-endian — đúng cách các field_set `bits: [u8;4]` của
+/// `device-driver` đọc, khớp quy ước SMBus/SBS) vào `buffer`, cắt theo độ dài
+/// `buffer` thật sự có.
+fn fill_le(buffer: &mut [u8], value: u32) {
+    let bytes = value.to_le_bytes();
+    let n = buffer.len().min(bytes.len());
+    buffer[..n].copy_from_slice(&bytes[..n]);
 }
 
 impl I2cDevice for Bq40z50Gauge {
@@ -223,16 +257,16 @@ impl I2cDevice for Bq40z50Gauge {
                     *slot = byte;
                 }
             }
-            REG_SAFETY_STATUS | REG_PF_STATUS => {
-                let n = buffer.len().min(4);
-                buffer[..n].fill(0);
-            }
+            REG_SAFETY_STATUS => fill_le(buffer, self.safety_status),
+            REG_PF_STATUS => fill_le(buffer, self.pf_status),
             REG_OPERATION_STATUS => {
-                // SEC nằm ở bit 8..10 (byte 1, bit 0..2) của thanh ghi 32-bit.
-                let word = [0, self.security_state(), 0, 0];
-                for (slot, byte) in buffer.iter_mut().zip(word) {
-                    *slot = byte;
-                }
+                // SEC nằm ở bit 8..10 (byte 1, bit 0..2) của thanh ghi 32-bit,
+                // luôn lấy từ `self.sec` — đè lên bất cứ gì `with_operation_status`
+                // đặt ở các bit đó.
+                const SEC_MASK: u32 = 0b111 << 8;
+                let bits =
+                    (self.operation_status & !SEC_MASK) | (u32::from(self.security_state()) << 8);
+                fill_le(buffer, bits);
             }
             MAC_CMD => {
                 // Không có phản hồi MAC nào cần đọc lại trong tập lệnh hiện hỗ trợ

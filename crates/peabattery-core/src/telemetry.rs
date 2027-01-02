@@ -33,16 +33,24 @@ pub struct Notice {
     pub text: &'static str,
 }
 
-/// Một số đo nhiệt độ kèm nhãn cảm biến (`"Pack"`, `"FET"`, ...), đơn vị 0,1 °C.
+/// Một số đo nhiệt độ kèm nhãn cảm biến (`"Pack"`, `"FET"`, ...), đơn vị 0,01 °C.
+///
+/// Dùng 0,01 °C (không phải 0,1 °C) để đổi từ 0,1 K của SBS sang °C không bao
+/// giờ cần làm tròn: 0 °C = 273,15 K, hằng số đó ở thang 0,1 K là 2731,5 — một
+/// số có `.5`, nên trừ nó ở thang 0,1 °C luôn ra kết quả có đuôi `.5` (không
+/// bao giờ là số nguyên), và làm tròn ở đó luôn lệch cùng một chiều, không bao
+/// giờ bù lại cho nhau. Ở thang 0,01 °C, hằng số là 27315 (số nguyên), nên
+/// phép trừ luôn ra số nguyên — không có gì để làm tròn hay lệch cả. Phát hiện
+/// khi so kết quả với một công cụ đọc BQ40Z50 khác trên cùng một pack thật.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TemperatureReading {
     pub label: &'static str,
-    pub deci_celsius: i16,
+    pub centi_celsius: i16,
 }
 
 impl TemperatureReading {
     pub fn celsius(self) -> f32 {
-        f32::from(self.deci_celsius) / 10.0
+        f32::from(self.centi_celsius) / 100.0
     }
 }
 
@@ -93,7 +101,7 @@ impl Telemetry {
         self.temperatures
             .iter()
             .copied()
-            .max_by_key(|t| t.deci_celsius)
+            .max_by_key(|t| t.centi_celsius)
     }
 
     /// Mức nghiêm trọng cao nhất trong các cờ đang bật.
@@ -161,9 +169,9 @@ mod tests {
 
     #[test]
     fn hottest_picks_highest_temperature() {
-        let sensor = |label, deci_celsius| TemperatureReading {
+        let sensor = |label, centi_celsius| TemperatureReading {
             label,
-            deci_celsius,
+            centi_celsius,
         };
         let t = telemetry(vec![], vec![sensor("Pack", 281), sensor("FET", 335)]);
         assert_eq!(t.hottest(), Some(sensor("FET", 335)));

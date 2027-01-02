@@ -41,9 +41,9 @@ pub fn amp_hours(mah: impl Into<i64>) -> String {
     fixed(round_div(mah.into(), 10), 100, 2)
 }
 
-/// 0,1 °C → °C, 1 chữ số thập phân: `274` → `"27.4"`.
-pub fn celsius(deci: impl Into<i64>) -> String {
-    fixed(deci.into(), 10, 1)
+/// 0,01 °C → °C, 2 chữ số thập phân: `2740` → `"27.40"`.
+pub fn celsius(centi: impl Into<i64>) -> String {
+    fixed(centi.into(), 100, 2)
 }
 
 /// Số phút → `"42m"` hoặc `"1h 42m"`.
@@ -74,9 +74,10 @@ mod tests {
     fn capacity_and_temperature() {
         assert_eq!(amp_hours(3_100_u32), "3.10");
         assert_eq!(amp_hours(4_800_u32), "4.80");
-        assert_eq!(celsius(274_i16), "27.4");
-        assert_eq!(celsius(-35_i16), "-3.5");
-        assert_eq!(celsius(5_i16), "0.5");
+        assert_eq!(celsius(2_740_i16), "27.40");
+        assert_eq!(celsius(2_145_i16), "21.45");
+        assert_eq!(celsius(-350_i16), "-3.50");
+        assert_eq!(celsius(5_i16), "0.05");
     }
 
     #[test]

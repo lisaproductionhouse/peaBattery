@@ -29,8 +29,13 @@ macro_rules! flag {
 
 pub fn operation_flags(status: &OperationStatus) -> Vec<StatusFlag> {
     use Severity::{Fault, Info};
+    // Không thêm DSG ở đây: `peabattery_adapters::status_flags` (từ
+    // BatteryStatus chuẩn, SmartBattery) đã có một cờ DSG rồi — cùng tên nhưng
+    // đọc từ thanh ghi khác (OperationStatus.DSG ở đây), hai bit không luôn
+    // trùng nhau (ví dụ DSG của OperationStatus có thể bật dù dòng điện đang
+    // bằng 0), nên gộp cả hai sẽ có lúc hiện hai viên "DSG" cùng lúc, mô tả
+    // khác nhau — giữ đúng một cái, bỏ cái ở đây.
     [
-        (status.dsg(), flag!("DSG", "Discharge FET enabled", Info)),
         (status.chg(), flag!("CHG", "Charge FET enabled", Info)),
         (
             status.init(),
@@ -124,3 +129,10 @@ pub fn permanent_fail_flags(status: &PfStatus) -> Vec<StatusFlag> {
     .filter_map(|(active, flag)| active.then_some(flag))
     .collect()
 }
+
+// `OperationStatus`/`SafetyStatus`/`PfStatus` chỉ đọc (`access: RO` trong
+// manifest của driver) nên không có hàm dựng tuỳ ý ở đây để unit-test trực
+// tiếp — test cho các hàm này nằm ở `peabattery-chip-bq40z50/tests/integration.rs`,
+// đi qua `peabattery_sim::i2c::Bq40z50Gauge::with_operation_status`/
+// `with_safety_status`/`with_pf_status` rồi đọc bằng driver thật, giống mọi
+// test khác trong crate này.
